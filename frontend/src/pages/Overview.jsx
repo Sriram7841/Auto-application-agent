@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import { windowText } from '../timezones'
 
 const Step = ({ done, children, onClick }) => (
   <li className="flex items-center gap-3 py-1.5">
@@ -22,7 +23,7 @@ export default function Overview({ settings: s, go }) {
 
   const runNow = async () => {
     setMsg('')
-    try { await api('/agent/run-now', { method: 'POST' }); setMsg('Run started. It stops by itself after 60 minutes.'); load() }
+    try { await api('/agent/run-now', { method: 'POST' }); setMsg('Test run started. It stops by itself after 60 minutes.'); load() }
     catch (e) { setMsg(e.message) }
   }
 
@@ -48,7 +49,7 @@ export default function Overview({ settings: s, go }) {
             {runs.map(r => (
               <li key={r.id} className="py-2">
                 <button className="w-full flex justify-between text-sm" onClick={() => setOpen(open === r.id ? null : r.id)}>
-                  <span>{new Date(r.started_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} · <span className="text-slate-500">{r.trigger}</span></span>
+                  <span>{new Date(r.started_at).toLocaleString(undefined, { timeZone: s?.timezone })} · <span className="text-slate-500">{r.trigger}</span></span>
                   <span className="flex gap-3"><span className="text-emerald-700">{r.applied_count} applied</span>
                     <span className="text-slate-500">{r.tokens_used.toLocaleString()} tokens</span>
                     <span className={r.status === 'done' ? 'text-slate-700' : r.status === 'running' ? 'text-indigo-600' : 'text-amber-700'}>{r.status}</span></span>
@@ -63,7 +64,8 @@ export default function Overview({ settings: s, go }) {
         <div className="card">
           <h2 className="font-semibold">Agent</h2>
           <p className="text-sm text-slate-600 mt-1">
-            Scheduled daily <b>07:00–08:00 IST</b>: {s?.agent_enabled ? <span className="text-emerald-700 font-medium">ON</span> : <span className="text-red-600 font-medium">OFF</span>}
+            Daily window <b>{windowText(s)}</b>: {s?.agent_enabled ? <span className="text-emerald-700 font-medium">ON</span> : <span className="text-red-600 font-medium">OFF</span>}
+            {s?.next_run && <span className="block text-slate-500 mt-1">Next run: {new Date(s.next_run).toLocaleString(undefined, { timeZone: s.timezone, dateStyle: 'medium', timeStyle: 'short' })} ({s.timezone.replace(/_/g, ' ')})</span>}
             {s && !s.auto_submit && <span className="block text-amber-700 mt-1">Dry-run mode: forms are filled but not submitted.</span>}
           </p>
           <button className="btn-primary w-full mt-4" disabled={status?.running} onClick={runNow}>

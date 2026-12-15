@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -12,23 +13,24 @@ from fastapi.staticfiles import StaticFiles
 from .config import get_settings
 from .db import init_db
 from .routers.api import router
-from .services.agent import daily_run, weekly_profile_sync
+from .services.agent import scheduler_tick, weekly_profile_sync
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 s = get_settings()
-scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
+scheduler = AsyncIOScheduler(timezone="UTC")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
     if s.enable_scheduler:
-        scheduler.add_job(daily_run, CronTrigger(hour=s.run_hour, minute=s.run_minute, timezone="Asia/Kolkata"),
-                          id="daily_run", replace_existing=True, misfire_grace_time=900, coalesce=True)
-        scheduler.add_job(weekly_profile_sync, CronTrigger(day_of_week="sun", hour=6, minute=0, timezone="Asia/Kolkata"),
+        # Every minute: start any user whose own local run window has opened (per-user time zones)
+        scheduler.add_job(scheduler_tick, IntervalTrigger(minutes=1), id="tick", replace_existing=True,
+                          max_instances=1, coalesce=True)
+        scheduler.add_job(weekly_profile_sync, CronTrigger(day_of_week="sun", hour=0, minute=30, timezone="UTC"),
                           id="weekly_sync", replace_existing=True, misfire_grace_time=3600)
         scheduler.start()
-        logging.getLogger("autoapply").info("Scheduler started: daily %02d:%02d IST", s.run_hour, s.run_minute)
+        logging.getLogger("autoapply").info("Scheduler started (per-user time zones)")
     yield
     if scheduler.running:
         scheduler.shutdown(wait=False)

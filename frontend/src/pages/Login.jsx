@@ -35,7 +35,7 @@ export default function Login({ onLogin }) {
         <h1 className="text-2xl font-bold">AutoApply-Agent</h1>
         <p className="text-slate-600 mt-2 text-sm">
           Your AI job-application agent. Bring any LLM key, connect LinkedIn &amp; Naukri, and it applies to matching jobs
-          every morning between <b>{cfg?.window || '07:00–08:00 IST'}</b>.
+          every day in a time window you choose, <b>in your own time zone</b>.
         </p>
         <div className="flex justify-center mt-6"><div ref={btn} /></div>
         {err && <p className="mt-4 text-sm text-red-600">{err}</p>}

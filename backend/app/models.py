@@ -45,6 +45,13 @@ class UserConfig(Base):
     use_linkedin: Mapped[bool] = mapped_column(Boolean, default=True)
     use_naukri: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    # Per-user schedule (any IANA time zone)
+    timezone: Mapped[str] = mapped_column(String(64), default="Asia/Kolkata")
+    run_start: Mapped[str] = mapped_column(String(5), default="07:00")  # HH:MM local time
+    run_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    schedule_configured: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_run_local_date: Mapped[str] = mapped_column(String(10), default="")
+
     # Sessions (encrypted Playwright cookie lists)
     linkedin_cookies_enc: Mapped[str] = mapped_column(Text, default="")
     naukri_cookies_enc: Mapped[str] = mapped_column(Text, default="")

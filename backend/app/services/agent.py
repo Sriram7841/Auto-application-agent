@@ -5,6 +5,7 @@ import logging
 import os
 import tempfile
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from playwright.async_api import async_playwright
 from sqlalchemy import select
@@ -21,15 +22,53 @@ from .llm_engine import PROFILE_SYSTEM, BudgetExceeded, LLMEngine
 
 log = logging.getLogger("autoapply")
 RUNNING: set[int] = set()
+_SEM: asyncio.Semaphore | None = None
+
+
+def _sem() -> asyncio.Semaphore:
+    global _SEM
+    if _SEM is None:
+        _SEM = asyncio.Semaphore(get_settings().max_concurrent_users)
+    return _SEM
 PLATFORMS = {"linkedin": linkedin_worker, "naukri": naukri_worker}
 
 
-def today_ist():
-    return datetime.now(IST).date()
+def tz_of(cfg: UserConfig | None) -> ZoneInfo:
+    try:
+        return ZoneInfo((cfg.timezone if cfg else "") or get_settings().default_timezone)
+    except Exception:
+        return IST
+
+
+def parse_hhmm(v: str) -> tuple[int, int]:
+    h, m = (v or "07:00").split(":")
+    return int(h), int(m)
+
+
+def window_for(cfg: UserConfig, now: datetime | None = None) -> tuple[datetime, datetime]:
+    """Today's run window (start, deadline) in the user's own time zone."""
+    tz = tz_of(cfg)
+    now = (now or datetime.now(tz)).astimezone(tz)
+    h, m = parse_hhmm(cfg.run_start)
+    start = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return start, start + timedelta(minutes=cfg.run_minutes or 60)
+
+
+def next_run(cfg: UserConfig) -> datetime:
+    start, end = window_for(cfg)
+    now = datetime.now(tz_of(cfg))
+    if now >= end - timedelta(minutes=5) or cfg.last_run_local_date == start.date().isoformat():
+        start = start + timedelta(days=1)
+    return start
+
+
+async def _user_day(db, user_id: int):
+    cfg = await db.get(UserConfig, user_id)
+    return datetime.now(tz_of(cfg)).date()
 
 
 async def tokens_used_today(db, user_id: int) -> int:
-    row = await db.get(DailyUsage, (user_id, today_ist()))
+    row = await db.get(DailyUsage, (user_id, await _user_day(db, user_id)))
     return row.tokens if row else 0
 
 
@@ -37,11 +76,12 @@ async def add_tokens(user_id: int, n: int):
     if not n:
         return
     async with SessionLocal() as db:
-        row = await db.get(DailyUsage, (user_id, today_ist()))
+        day = await _user_day(db, user_id)
+        row = await db.get(DailyUsage, (user_id, day))
         if row:
             row.tokens += n
         else:
-            db.add(DailyUsage(user_id=user_id, day=today_ist(), tokens=n))
+            db.add(DailyUsage(user_id=user_id, day=day, tokens=n))
         await db.commit()
 
 
@@ -113,8 +153,10 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
         await db.commit()
         run_id = run.id
 
+    user_tz = deadline.tzinfo or IST
+
     def logline(msg: str):
-        stamp = datetime.now(IST).strftime("%H:%M:%S")
+        stamp = datetime.now(user_tz).strftime("%H:%M:%S")
         lines.append(f"[{stamp}] {msg}")
         log.info("user %s: %s", user_id, msg)
 
@@ -219,51 +261,48 @@ async def _set_session(user_id: int, plat: str, st: str):
         await db.commit()
 
 
-def todays_deadline() -> datetime:
-    s = get_settings()
-    now = datetime.now(IST)
-    return now.replace(hour=s.deadline_hour, minute=s.deadline_minute, second=0, microsecond=0)
-
-
 async def run_with_deadline(user_ids: list[int], deadline: datetime, trigger: str):
-    sem = asyncio.Semaphore(get_settings().max_concurrent_users)
+    """Runs users under a global concurrency limit with a hard kill-switch at the deadline."""
 
     async def one(uid):
-        async with sem:
-            if datetime.now(IST) < deadline:
+        async with _sem():
+            if datetime.now(timezone.utc) < deadline:
                 await run_for_user(uid, deadline, trigger)
 
-    seconds = (deadline - datetime.now(IST)).total_seconds()
+    seconds = (deadline - datetime.now(timezone.utc)).total_seconds()
     if seconds <= 0:
         return
     try:
-        # hard kill-switch: cancels any worker still running at the deadline (+ small grace for DB writes)
         await asyncio.wait_for(asyncio.gather(*(one(u) for u in user_ids)), timeout=seconds + 30)
     except asyncio.TimeoutError:
-        log.warning("Kill-switch fired at deadline")
+        log.warning("Kill-switch fired at deadline for users %s", user_ids)
 
 
-DAILY_STARTED: dict = {"day": None}
+_BG: set[asyncio.Task] = set()
 
 
-def in_window() -> bool:
-    s = get_settings()
-    now = datetime.now(IST)
-    start = now.replace(hour=s.run_hour, minute=s.run_minute, second=0, microsecond=0)
-    return start <= now < todays_deadline() - timedelta(minutes=5)
-
-
-async def daily_run():
-    """Started by APScheduler at 07:00 IST, or by /api/cron/tick if the server was asleep at 07:00."""
-    if DAILY_STARTED["day"] == today_ist():
-        return
-    DAILY_STARTED["day"] = today_ist()
-    deadline = todays_deadline()
+async def scheduler_tick() -> list[int]:
+    """Called every minute (and by /api/cron/tick). Starts each user whose own local window is open
+    and who has not run yet today in their time zone."""
+    started = []
     async with SessionLocal() as db:
-        rows = await db.execute(select(UserConfig.user_id).where(UserConfig.agent_enabled.is_(True)))
-        ids = [r[0] for r in rows]
-    log.info("Daily run for %d users, deadline %s", len(ids), deadline)
-    await run_with_deadline(ids, deadline, "scheduled")
+        rows = await db.execute(select(UserConfig).where(UserConfig.agent_enabled.is_(True)))
+        for cfg in rows.scalars():
+            if cfg.user_id in RUNNING:
+                continue
+            start, deadline = window_for(cfg)
+            now = datetime.now(tz_of(cfg))
+            today = start.date().isoformat()
+            if start <= now < deadline - timedelta(minutes=5) and cfg.last_run_local_date != today:
+                cfg.last_run_local_date = today
+                started.append((cfg.user_id, deadline))
+        await db.commit()
+    for uid, deadline in started:
+        t = asyncio.create_task(run_with_deadline([uid], deadline, "scheduled"))
+        _BG.add(t)
+        t.add_done_callback(_BG.discard)
+        log.info("Scheduled run started for user %s (deadline %s)", uid, deadline.isoformat())
+    return [u for u, _ in started]
 
 
 async def weekly_profile_sync():
@@ -277,5 +316,5 @@ async def weekly_profile_sync():
             log.warning("weekly sync failed for %s: %s", uid, e)
 
 
-def manual_deadline() -> datetime:
-    return datetime.now(IST) + timedelta(minutes=get_settings().run_now_minutes)
+def manual_deadline(cfg: UserConfig | None = None) -> datetime:
+    return datetime.now(tz_of(cfg)) + timedelta(minutes=get_settings().run_now_minutes)

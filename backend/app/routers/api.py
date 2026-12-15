@@ -1,6 +1,8 @@
 import asyncio
 import io
 import json
+import re
+from zoneinfo import available_timezones
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -56,21 +58,17 @@ async def health():
 @router.api_route("/cron/tick", methods=["GET", "POST"])
 async def cron_tick():
     """Keep-alive + catch-up trigger for hosts that sleep (e.g. Render free tier). Safe to call publicly:
-    it only starts the daily run once per day, and only inside the 07:00-08:00 IST window."""
-    started = False
-    if agent.in_window() and agent.DAILY_STARTED["day"] != agent.today_ist():
-        _spawn(agent.daily_run())
-        started = True
-    return {"ok": True, "started": started, "in_window": agent.in_window(),
-            "daily_started_today": agent.DAILY_STARTED["day"] == agent.today_ist(),
-            "running_users": len(agent.RUNNING)}
+    it only starts users whose own run window is open, once per local day."""
+    started = await agent.scheduler_tick()
+    return {"ok": True, "started_users": len(started), "running_users": len(agent.RUNNING)}
 
 
 @router.get("/public-config")
 async def public_config():
     s = get_settings()
     return {"google_client_id": s.google_client_id,
-            "window": f"{s.run_hour:02d}:{s.run_minute:02d}-{s.deadline_hour:02d}:{s.deadline_minute:02d} IST",
+            "default_timezone": s.default_timezone, "default_run_start": s.default_run_start,
+            "default_run_minutes": s.default_run_minutes,
             "providers": {k: v["label"] for k, v in PROVIDERS.items()}}
 
 
@@ -124,6 +122,9 @@ def _settings_out(cfg: UserConfig, used: int) -> dict:
         "linkedin_session_status": cfg.linkedin_session_status, "naukri_session_status": cfg.naukri_session_status,
         "resume_filename": cfg.resume_filename, "extra_facts": cfg.extra_facts,
         "has_profile": bool(cfg.candidate_profile),
+        "timezone": cfg.timezone, "run_start": cfg.run_start, "run_minutes": cfg.run_minutes,
+        "schedule_configured": cfg.schedule_configured,
+        "next_run": iso(agent.next_run(cfg)) if cfg.agent_enabled else None,
         "profile_synced_at": iso(cfg.profile_synced_at),
     }
 
@@ -151,6 +152,9 @@ class SettingsIn(BaseModel):
     use_linkedin: bool | None = None
     use_naukri: bool | None = None
     extra_facts: str | None = None
+    timezone: str | None = None
+    run_start: str | None = None
+    run_minutes: int | None = None
 
 
 @router.put("/settings")
@@ -158,6 +162,17 @@ async def put_settings(body: SettingsIn, user: User = Depends(current_user), db:
     cfg = await _cfg(db, user)
     data = body.model_dump(exclude_none=True)
     key = data.pop("api_key", None)
+    if "timezone" in data:
+        if data["timezone"] not in available_timezones():
+            raise HTTPException(400, f"Unknown time zone: {data['timezone']}")
+        cfg.schedule_configured = True
+    if "run_start" in data:
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", data["run_start"]):
+            raise HTTPException(400, "Start time must be HH:MM (24-hour)")
+    if "run_minutes" in data:
+        data["run_minutes"] = max(15, min(240, int(data["run_minutes"])))
+    if data.get("timezone", cfg.timezone) != cfg.timezone or data.get("run_start", cfg.run_start) != cfg.run_start:
+        cfg.last_run_local_date = ""  # schedule moved: allow a run in the new window today
     for k, v in data.items():
         if isinstance(v, str):
             v = v.strip()
@@ -259,11 +274,12 @@ async def put_profile(body: ProfileIn, user: User = Depends(current_user), db: A
 
 
 @router.post("/agent/run-now")
-async def run_now(user: User = Depends(current_user)):
+async def run_now(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     if user.id in agent.RUNNING:
         raise HTTPException(409, "A run is already in progress")
-    _spawn(agent.run_with_deadline([user.id], agent.manual_deadline(), "manual"))
-    return {"ok": True, "deadline": agent.manual_deadline().isoformat()}
+    deadline = agent.manual_deadline(await db.get(UserConfig, user.id))
+    _spawn(agent.run_with_deadline([user.id], deadline, "manual"))
+    return {"ok": True, "deadline": deadline.isoformat()}
 
 
 @router.get("/agent/status")

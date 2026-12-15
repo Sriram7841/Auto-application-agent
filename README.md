@@ -1,14 +1,15 @@
 # ⚡ AutoApply-Agent
 
-An open-source AI agent that applies to jobs for you on **LinkedIn (Easy Apply)** and **Naukri** every morning between **07:00 and 08:00 IST**. Users sign in with Google and bring their own LLM API key. The agent works from their resume and profiles.
+An open-source AI agent that applies to jobs for you on **LinkedIn (Easy Apply)** and **Naukri** every day in a **time window each user chooses, in their own time zone** (for example 07:00–08:00 in Asia/Kolkata, America/New_York or Europe/London). Users sign in with Google and bring their own LLM API key. The agent works from their resume and profiles.
 
 - **Sign in with Google**: multi-user, with each user's data kept separate
 - **Any LLM key**: Google Gemini (AI Studio), Anthropic Claude, OpenAI, Groq, OpenRouter and xAI are detected automatically from the key. Any other OpenAI-compatible endpoint works through a Base URL.
 - **Encrypted at rest**: API keys and session cookies are stored with Fernet encryption
 - **Profile ingestion**: the resume PDF and the LinkedIn and Naukri profile pages become a structured `CandidateProfile`, which the user can edit. It re-syncs every Sunday.
+- **Per-user schedule**: each user picks a time zone (any IANA zone), a start time and a run length of 15 minutes to 4 hours. New users default to their browser's time zone. The server checks every minute who is due, and daylight-saving changes are handled automatically.
 - **Daily pipeline**: discover jobs → skip duplicates → AI match score → apply → answer screening questions → log the result
 - **Truthful answers only**: the agent never invents experience, salary or legal status. If it can't answer a question truthfully, the job is marked *Needs attention* and isn't submitted.
-- **Safety rails**: a hard kill-switch at 08:00 IST, a daily token budget, per-platform daily caps, a dry-run mode and human-paced delays of 8–22 s. On a login wall or security checkpoint the agent **stops** and asks the user for fresh cookies. It does not try to bypass these.
+- **Safety rails**: a hard kill-switch when each user's window ends, a daily token budget, per-platform daily caps, a dry-run mode and human-paced delays of 8–22 s. On a login wall or security checkpoint the agent **stops** and asks the user for fresh cookies. It does not try to bypass these.
 
 ## Architecture
 
@@ -16,7 +17,7 @@ An open-source AI agent that applies to jobs for you on **LinkedIn (Easy Apply)*
 AutoApply-Agent/
 ├── backend/              FastAPI + SQLAlchemy (async) + APScheduler + Playwright
 │   └── app/
-│       ├── main.py               app, scheduler (07:00 IST cron), serves built frontend
+│       ├── main.py               app, per-minute scheduler tick (per-user time zones), serves built frontend
 │       ├── routers/api.py        REST API
 │       ├── services/llm_engine.py  multi-provider LLM layer + prompts
 │       ├── services/agent.py     profile sync, daily run, kill-switch
@@ -53,7 +54,7 @@ cd ../frontend && npm install && npm run dev   # UI on :5173 (proxies /api)
 
 ## Deploy
 
-### Railway (recommended: the service stays awake, so the 07:00 cron fires reliably)
+### Railway (recommended: the service stays awake, so the scheduler fires reliably)
 1. **New Project → Deploy from GitHub repo** → pick this repo. `railway.json` makes Railway build the `Dockerfile`.
 2. **+ New → Database → PostgreSQL**. In the app service, add the variable `DATABASE_URL=${{Postgres.DATABASE_URL}}`.
 3. Add `SECRET_KEY` (a long random string) and `GOOGLE_CLIENT_ID`.
@@ -61,7 +62,7 @@ cd ../frontend && npm install && npm run dev   # UI on :5173 (proxies /api)
 
 ### Render
 1. **New → Blueprint** → select this repo. `render.yaml` creates the Docker web service and a Postgres database.
-2. Set `GOOGLE_CLIENT_ID` when prompted. Use a paid instance, because free instances sleep and would miss the morning window.
+2. Set `GOOGLE_CLIENT_ID` when prompted. On the free plan, the included GitHub Actions workflow (`.github/workflows/agent-window.yml`) pings the app every 10 minutes so it stays awake. A paid instance is more reliable.
 
 ### Frontend on Vercel / Netlify (optional split hosting)
 - Root directory: `frontend`. Build command: `npm run build`. Output directory: `dist`.
@@ -71,7 +72,8 @@ cd ../frontend && npm install && npm run dev   # UI on :5173 (proxies /api)
 ## Using the app
 1. **AI & Preferences**: paste any LLM key and click **Test key**. Set roles, locations, minimum score and daily cap. Add extra facts such as CTC, notice period and relocation.
 2. **Profile & Sessions**: upload your resume PDF and paste your LinkedIn `li_at` cookie and/or your Naukri cookie header. Then click **Sync profile with AI** and review the JSON.
-3. **Dashboard → Run now** starts a test run of up to 60 minutes. After that, the agent runs automatically every day at 07:00 IST.
+3. **AI & Preferences → Daily schedule**: pick your time zone, start time and run length.
+4. **Dashboard → Run now** starts a test run of up to 60 minutes. After that, the agent runs automatically every day in your window.
 
 > Tip: start with **Auto-submit off** (dry run). Check the scores and answers in *Applications*, then switch it on.
 
@@ -80,7 +82,7 @@ cd ../frontend && npm install && npm run dev   # UI on :5173 (proxies /api)
 - **Sessions expire**: if a cookie is used from a cloud server IP, LinkedIn may revoke it or ask for verification. The agent detects this, stops, and marks the session *Expired* so the user can paste a fresh one.
 - **UI changes**: LinkedIn and Naukri change their page markup often. The locators live in `backend/app/workers/*_worker.py` and may need updates.
 - **External applications** (jobs that send you to a company site) are skipped.
-- Scale: each user's run launches one headless Chromium. `MAX_CONCURRENT_USERS` (default 2) controls how many run in parallel inside the one-hour window, so size your instance accordingly (about 1 GB RAM per concurrent user).
+- Scale: each user's run launches one headless Chromium. `MAX_CONCURRENT_USERS` (default 2) controls how many run in parallel; users whose windows overlap wait their turn, so size your instance accordingly (about 1 GB RAM per concurrent user).
 
 ## License
 MIT

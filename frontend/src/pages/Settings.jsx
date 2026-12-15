@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import { addMinutes, allTimeZones, browserTimeZone, tzLabel } from '../timezones'
+
+const ZONES = allTimeZones()
 
 const Toggle = ({ checked, onChange, label, hint }) => (
   <label className="flex items-start gap-3 cursor-pointer">
@@ -23,7 +26,8 @@ export default function SettingsPage({ settings, onSaved }) {
       const body = { base_url: f.base_url, model: f.model, daily_token_budget: Number(f.daily_token_budget),
         linkedin_url: f.linkedin_url, naukri_url: f.naukri_url, target_roles: f.target_roles, locations: f.locations,
         min_score: Number(f.min_score), max_per_platform: Number(f.max_per_platform), agent_enabled: f.agent_enabled,
-        auto_submit: f.auto_submit, use_linkedin: f.use_linkedin, use_naukri: f.use_naukri, extra_facts: f.extra_facts }
+        auto_submit: f.auto_submit, use_linkedin: f.use_linkedin, use_naukri: f.use_naukri, extra_facts: f.extra_facts,
+        timezone: f.timezone, run_start: f.run_start, run_minutes: Number(f.run_minutes) }
       if (key) body.api_key = key
       const r = await api('/settings', { method: 'PUT', body }); onSaved(r); setKey(''); setMsg('Saved ✓')
     } catch (e) { setMsg(e.message) } finally { setBusy(false) }
@@ -80,7 +84,7 @@ export default function SettingsPage({ settings, onSaved }) {
             placeholder={'Current CTC: 8 LPA\nExpected CTC: 12 LPA\nNotice period: 30 days\nWilling to relocate: Yes\nAuthorized to work in India: Yes'} />
           <p className="hint">The agent answers only from your profile and these facts. Questions it can't answer truthfully are left for you.</p></div>
         <div className="space-y-2">
-          <Toggle checked={f.agent_enabled} onChange={v => set('agent_enabled', v)} label="Run automatically every day 07:00–08:00 IST" />
+          <Toggle checked={f.agent_enabled} onChange={v => set('agent_enabled', v)} label="Run automatically every day (see Daily schedule)" />
           <Toggle checked={f.auto_submit} onChange={v => set('auto_submit', v)} label="Auto-submit applications" hint="Turn off for dry-run: jobs are scored and forms filled, but nothing is submitted." />
           <div className="flex gap-6">
             <Toggle checked={f.use_linkedin} onChange={v => set('use_linkedin', v)} label="LinkedIn" />
@@ -88,6 +92,36 @@ export default function SettingsPage({ settings, onSaved }) {
           </div>
         </div>
         <button className="btn-primary" disabled={busy} onClick={save}>Save preferences</button>
+      </div>
+
+      <div className="card space-y-4 lg:col-span-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-semibold">Daily schedule</h2>
+          <span className="text-sm text-slate-600">Runs every day <b>{f.run_start}–{addMinutes(f.run_start, f.run_minutes)}</b> in <b>{f.timezone.replace(/_/g, ' ')}</b></span>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div className="sm:col-span-1">
+            <label className="label">Time zone</label>
+            <select className="input" value={f.timezone} onChange={e => set('timezone', e.target.value)}>
+              <optgroup label="Popular">{ZONES.popular.map(z => <option key={z} value={z}>{tzLabel(z)}</option>)}</optgroup>
+              {!ZONES.popular.includes(f.timezone) && !ZONES.rest.includes(f.timezone) && <option value={f.timezone}>{tzLabel(f.timezone)}</option>}
+              {ZONES.rest.length > 0 && <optgroup label="All time zones">{ZONES.rest.map(z => <option key={z} value={z}>{tzLabel(z)}</option>)}</optgroup>}
+            </select>
+            <button type="button" className="text-xs text-indigo-700 mt-1 hover:underline" onClick={() => set('timezone', browserTimeZone())}>Use my device time zone ({browserTimeZone()})</button>
+          </div>
+          <div>
+            <label className="label">Start time</label>
+            <input className="input" type="time" value={f.run_start} onChange={e => set('run_start', e.target.value)} />
+          </div>
+          <div>
+            <label className="label">Run length</label>
+            <select className="input" value={f.run_minutes} onChange={e => set('run_minutes', e.target.value)}>
+              {[15, 30, 45, 60, 90, 120, 180, 240].map(m => <option key={m} value={m}>{m < 60 ? `${m} minutes` : `${m / 60} hour${m > 60 ? 's' : ''}`}</option>)}
+            </select>
+          </div>
+        </div>
+        <p className="hint">The agent starts at your chosen local time and is stopped automatically when the window ends. Daylight-saving changes are handled for you.</p>
+        <button className="btn-primary" disabled={busy} onClick={save}>Save schedule</button>
       </div>
       {msg && <div className="lg:col-span-2 text-sm text-slate-700">{msg}</div>}
     </div>

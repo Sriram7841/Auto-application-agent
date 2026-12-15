@@ -1,10 +1,11 @@
-# Wakes the server and keeps it awake during the 07:00-08:00 IST agent window.
-# Needed on hosts that sleep when idle (Render free tier). Harmless on always-on hosts.
+# Keeps the server awake and triggers the per-user scheduler. Users can pick any time zone and
+# start time, so this pings around the clock. Needed on hosts that sleep when idle (Render free
+# tier, which sleeps after 15 idle minutes). Harmless on always-on hosts.
 # GitHub may delay scheduled runs by a few minutes.
 name: agent-window
 on:
   schedule:
-    - cron: "*/5 1,2 * * *"   # every 5 min, 06:30-08:25 IST
+    - cron: "*/10 * * * *"   # every 10 minutes, all day
   workflow_dispatch:
 jobs:
   tick:

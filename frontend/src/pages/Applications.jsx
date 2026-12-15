@@ -32,7 +32,7 @@ export default function Applications() {
                 <td className="pr-3 capitalize">{r.platform}</td>
                 <td className="pr-3 font-semibold">{Math.round(r.match_score)}</td>
                 <td className="pr-3"><span className={`text-xs px-2 py-1 rounded-full whitespace-nowrap ${COLORS[r.status] || ''}`}>{r.status.replace('_', ' ')}</span></td>
-                <td className="text-slate-500 whitespace-nowrap">{new Date(r.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'short', timeStyle: 'short' })}</td>
+                <td className="text-slate-500 whitespace-nowrap">{new Date(r.created_at).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })}</td>
               </tr>
             ))}
           </tbody>

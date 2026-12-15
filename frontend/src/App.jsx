@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, getToken, setToken } from './api'
+import { browserTimeZone } from './timezones'
 import Login from './pages/Login.jsx'
 import Overview from './pages/Overview.jsx'
 import SettingsPage from './pages/Settings.jsx'
@@ -19,7 +20,11 @@ export default function App() {
   const [tab, setTab] = useState('overview')
   const [settings, setSettings] = useState(null)
 
-  const loadSettings = () => api('/settings').then(setSettings).catch(() => {})
+  const loadSettings = () => api('/settings').then(s => {
+    // First visit: default the schedule to the user's own time zone
+    if (!s.schedule_configured) return api('/settings', { method: 'PUT', body: { timezone: browserTimeZone() } }).then(setSettings).catch(() => setSettings(s))
+    setSettings(s)
+  }).catch(() => {})
 
   useEffect(() => {
     const out = () => { setUser(null); setSettings(null) }

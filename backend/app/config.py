@@ -16,11 +16,10 @@ class Settings(BaseSettings):
     frontend_origins: str = "*"
     frontend_dist: str = "../frontend/dist"
 
-    # Scheduler window (IST)
-    run_hour: int = 7
-    run_minute: int = 0
-    deadline_hour: int = 8
-    deadline_minute: int = 0
+    # Defaults for new users; every user picks their own time zone, start time and run length
+    default_timezone: str = "Asia/Kolkata"
+    default_run_start: str = "07:00"
+    default_run_minutes: int = 60
     enable_scheduler: bool = True
     run_now_minutes: int = 60
     max_concurrent_users: int = 2
