@@ -1,17 +1,25 @@
+# Render Blueprint. Free plan works thanks to the GitHub Actions keep-alive (.github/workflows/agent-window.yml).
+# For reliability use plan: starter (always on, 512MB+). Free Postgres expires after 30 days - switch
+# DATABASE_URL to Supabase/Neon or upgrade the database plan before then.
 services:
   - type: web
     name: autoapply-agent
     runtime: docker
-    plan: starter   # free instances sleep and would miss the 07:00 IST run
+    plan: free
+    region: singapore
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
     envVars:
       - key: SECRET_KEY
         generateValue: true
-      - key: GOOGLE_CLIENT_ID
-        sync: false
       - key: DATABASE_URL
-        fromDatabase: { name: autoapply-db, property: connectionString }
+        fromDatabase:
+          name: autoapply-db
+          property: connectionString
+      - key: MAX_CONCURRENT_USERS
+        value: "1"
 databases:
   - name: autoapply-db
-    plan: basic-256mb
+    plan: free
+    region: singapore
+    postgresMajorVersion: "16"

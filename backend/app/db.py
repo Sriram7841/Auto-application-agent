@@ -12,7 +12,10 @@ if _url.startswith("sqlite"):
     if d:
         os.makedirs(d, exist_ok=True)
 
-engine = create_async_engine(_url, pool_pre_ping=True)
+_args = {}
+if "pooler.supabase.com" in _url or "pgbouncer" in _url:
+    _args = {"statement_cache_size": 0}  # transaction poolers don't support prepared statements
+engine = create_async_engine(_url, pool_pre_ping=True, connect_args=_args)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
 

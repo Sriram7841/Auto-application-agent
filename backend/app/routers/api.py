@@ -53,6 +53,19 @@ async def health():
     return {"ok": True, "time_ist": datetime.now(IST).isoformat()}
 
 
+@router.api_route("/cron/tick", methods=["GET", "POST"])
+async def cron_tick():
+    """Keep-alive + catch-up trigger for hosts that sleep (e.g. Render free tier). Safe to call publicly:
+    it only starts the daily run once per day, and only inside the 07:00-08:00 IST window."""
+    started = False
+    if agent.in_window() and agent.DAILY_STARTED["day"] != agent.today_ist():
+        _spawn(agent.daily_run())
+        started = True
+    return {"ok": True, "started": started, "in_window": agent.in_window(),
+            "daily_started_today": agent.DAILY_STARTED["day"] == agent.today_ist(),
+            "running_users": len(agent.RUNNING)}
+
+
 @router.get("/public-config")
 async def public_config():
     s = get_settings()

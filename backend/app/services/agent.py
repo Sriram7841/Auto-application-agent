@@ -243,7 +243,21 @@ async def run_with_deadline(user_ids: list[int], deadline: datetime, trigger: st
         log.warning("Kill-switch fired at deadline")
 
 
+DAILY_STARTED: dict = {"day": None}
+
+
+def in_window() -> bool:
+    s = get_settings()
+    now = datetime.now(IST)
+    start = now.replace(hour=s.run_hour, minute=s.run_minute, second=0, microsecond=0)
+    return start <= now < todays_deadline() - timedelta(minutes=5)
+
+
 async def daily_run():
+    """Started by APScheduler at 07:00 IST, or by /api/cron/tick if the server was asleep at 07:00."""
+    if DAILY_STARTED["day"] == today_ist():
+        return
+    DAILY_STARTED["day"] = today_ist()
     deadline = todays_deadline()
     async with SessionLocal() as db:
         rows = await db.execute(select(UserConfig.user_id).where(UserConfig.agent_enabled.is_(True)))

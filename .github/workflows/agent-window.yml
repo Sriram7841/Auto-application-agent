@@ -1,0 +1,17 @@
+# Wakes the server and keeps it awake during the 07:00-08:00 IST agent window.
+# Needed on hosts that sleep when idle (Render free tier). Harmless on always-on hosts.
+# GitHub may delay scheduled runs by a few minutes.
+name: agent-window
+on:
+  schedule:
+    - cron: "*/5 1,2 * * *"   # every 5 min, 06:30-08:25 IST
+  workflow_dispatch:
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tick
+        run: |
+          URL="${{ vars.APP_URL }}"
+          URL="${URL:-https://autoapply-agent.onrender.com}"
+          curl -fsS --retry 5 --retry-delay 20 --max-time 120 "$URL/api/cron/tick" || true
