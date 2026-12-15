@@ -1,0 +1,98 @@
+from datetime import date, datetime, timezone
+
+from sqlalchemy import (
+    Boolean, Date, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .db import Base
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    google_sub: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    email: Mapped[str] = mapped_column(String(255))
+    name: Mapped[str] = mapped_column(String(255), default="")
+    picture: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class UserConfig(Base):
+    __tablename__ = "user_configs"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+
+    # LLM (bring your own key)
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    api_key_enc: Mapped[str] = mapped_column(Text, default="")
+    base_url: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[str] = mapped_column(String(128), default="")
+    daily_token_budget: Mapped[int] = mapped_column(Integer, default=300000)
+
+    # Job preferences
+    linkedin_url: Mapped[str] = mapped_column(Text, default="")
+    naukri_url: Mapped[str] = mapped_column(Text, default="")
+    target_roles: Mapped[str] = mapped_column(Text, default="")  # comma separated
+    locations: Mapped[str] = mapped_column(Text, default="")  # comma separated
+    min_score: Mapped[int] = mapped_column(Integer, default=70)
+    max_per_platform: Mapped[int] = mapped_column(Integer, default=15)
+    agent_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    auto_submit: Mapped[bool] = mapped_column(Boolean, default=True)
+    use_linkedin: Mapped[bool] = mapped_column(Boolean, default=True)
+    use_naukri: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    # Sessions (encrypted Playwright cookie lists)
+    linkedin_cookies_enc: Mapped[str] = mapped_column(Text, default="")
+    naukri_cookies_enc: Mapped[str] = mapped_column(Text, default="")
+    linkedin_session_status: Mapped[str] = mapped_column(String(32), default="")
+    naukri_session_status: Mapped[str] = mapped_column(String(32), default="")
+
+    # Resume + structured profile
+    resume_filename: Mapped[str] = mapped_column(String(255), default="")
+    resume_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    resume_text: Mapped[str] = mapped_column(Text, default="")
+    extra_facts: Mapped[str] = mapped_column(Text, default="")
+    candidate_profile: Mapped[str] = mapped_column(Text, default="")  # JSON
+    profile_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Application(Base):
+    __tablename__ = "applications"
+    __table_args__ = (UniqueConstraint("user_id", "platform", "job_id", name="uq_user_platform_job"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    platform: Mapped[str] = mapped_column(String(16))
+    job_id: Mapped[str] = mapped_column(String(64))
+    title: Mapped[str] = mapped_column(Text, default="")
+    company: Mapped[str] = mapped_column(Text, default="")
+    url: Mapped[str] = mapped_column(Text, default="")
+    match_score: Mapped[float] = mapped_column(Float, default=0)
+    reasoning: Mapped[str] = mapped_column(Text, default="")
+    # applied | matched (dry run) | low_score | skipped | failed | needs_attention
+    status: Mapped[str] = mapped_column(String(32), default="")
+    detail: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RunLog(Base):
+    __tablename__ = "run_logs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    trigger: Mapped[str] = mapped_column(String(16), default="scheduled")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="running")
+    applied_count: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_used: Mapped[int] = mapped_column(Integer, default=0)
+    log: Mapped[str] = mapped_column(Text, default="")
+
+
+class DailyUsage(Base):
+    __tablename__ = "daily_usage"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    tokens: Mapped[int] = mapped_column(Integer, default=0)

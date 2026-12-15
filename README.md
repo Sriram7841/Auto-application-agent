@@ -1,0 +1,86 @@
+# ⚡ AutoApply-Agent
+
+An open-source AI agent that applies to jobs for you on **LinkedIn (Easy Apply)** and **Naukri** every morning between **07:00 and 08:00 IST**. Users sign in with Google and bring their own LLM API key. The agent works from their resume and profiles.
+
+- **Sign in with Google**: multi-user, with each user's data kept separate
+- **Any LLM key**: Google Gemini (AI Studio), Anthropic Claude, OpenAI, Groq, OpenRouter and xAI are detected automatically from the key. Any other OpenAI-compatible endpoint works through a Base URL.
+- **Encrypted at rest**: API keys and session cookies are stored with Fernet encryption
+- **Profile ingestion**: the resume PDF and the LinkedIn and Naukri profile pages become a structured `CandidateProfile`, which the user can edit. It re-syncs every Sunday.
+- **Daily pipeline**: discover jobs → skip duplicates → AI match score → apply → answer screening questions → log the result
+- **Truthful answers only**: the agent never invents experience, salary or legal status. If it can't answer a question truthfully, the job is marked *Needs attention* and isn't submitted.
+- **Safety rails**: a hard kill-switch at 08:00 IST, a daily token budget, per-platform daily caps, a dry-run mode and human-paced delays of 8–22 s. On a login wall or security checkpoint the agent **stops** and asks the user for fresh cookies. It does not try to bypass these.
+
+## Architecture
+
+```
+AutoApply-Agent/
+├── backend/              FastAPI + SQLAlchemy (async) + APScheduler + Playwright
+│   └── app/
+│       ├── main.py               app, scheduler (07:00 IST cron), serves built frontend
+│       ├── routers/api.py        REST API
+│       ├── services/llm_engine.py  multi-provider LLM layer + prompts
+│       ├── services/agent.py     profile sync, daily run, kill-switch
+│       └── workers/              linkedin_worker.py, naukri_worker.py, shared form filling
+├── frontend/             React + Vite + Tailwind (vercel.json, netlify.toml)
+├── Dockerfile            one image: builds frontend, runs API + Chromium
+├── docker-compose.yml    local app + Postgres
+├── railway.json / render.yaml
+```
+
+In the default deployment, **one container serves both the website and the API**. That gives you one URL, with no CORS setup and no second host. If you prefer, you can still host the frontend separately on Vercel or Netlify.
+
+## Run locally
+
+```bash
+cp .env.example .env        # set SECRET_KEY and GOOGLE_CLIENT_ID
+docker compose up --build   # http://localhost:8000
+```
+
+Without Docker:
+
+```bash
+cd backend && pip install -r requirements.txt && playwright install --with-deps chromium
+uvicorn app.main:app --reload            # API on :8000
+cd ../frontend && npm install && npm run dev   # UI on :5173 (proxies /api)
+```
+
+## Google sign-in setup (required)
+
+1. Go to [Google Cloud Console](https://console.cloud.google.com/) → **APIs & Services → OAuth consent screen**. Configure it as *External*, add your app name, and publish it (or add test users).
+2. Go to **Credentials → Create credentials → OAuth client ID → Web application**.
+3. Under **Authorized JavaScript origins**, add your app URL (for example `https://autoapply-agent-production.up.railway.app`) and `http://localhost:8000`. No redirect URI is needed.
+4. Copy the Client ID into the `GOOGLE_CLIENT_ID` environment variable.
+
+## Deploy
+
+### Railway (recommended: the service stays awake, so the 07:00 cron fires reliably)
+1. **New Project → Deploy from GitHub repo** → pick this repo. `railway.json` makes Railway build the `Dockerfile`.
+2. **+ New → Database → PostgreSQL**. In the app service, add the variable `DATABASE_URL=${{Postgres.DATABASE_URL}}`.
+3. Add `SECRET_KEY` (a long random string) and `GOOGLE_CLIENT_ID`.
+4. **Settings → Networking → Generate Domain**. Add that domain to your Google OAuth origins.
+
+### Render
+1. **New → Blueprint** → select this repo. `render.yaml` creates the Docker web service and a Postgres database.
+2. Set `GOOGLE_CLIENT_ID` when prompted. Use a paid instance, because free instances sleep and would miss the morning window.
+
+### Frontend on Vercel / Netlify (optional split hosting)
+- Root directory: `frontend`. Build command: `npm run build`. Output directory: `dist`.
+- Set the env var `VITE_API_BASE_URL=https://<your-backend-domain>`.
+- On the backend, set `FRONTEND_ORIGINS=https://<your-frontend-domain>`. Add the frontend domain to your Google OAuth origins.
+
+## Using the app
+1. **AI & Preferences**: paste any LLM key and click **Test key**. Set roles, locations, minimum score and daily cap. Add extra facts such as CTC, notice period and relocation.
+2. **Profile & Sessions**: upload your resume PDF and paste your LinkedIn `li_at` cookie and/or your Naukri cookie header. Then click **Sync profile with AI** and review the JSON.
+3. **Dashboard → Run now** starts a test run of up to 60 minutes. After that, the agent runs automatically every day at 07:00 IST.
+
+> Tip: start with **Auto-submit off** (dry run). Check the scores and answers in *Applications*, then switch it on.
+
+## Important limitations (please read)
+- **Platform terms**: LinkedIn's User Agreement forbids bots and automated activity, and Naukri restricts automation too. Using this tool can get an account **restricted or banned**. You use it at your own risk and are responsible for your own account.
+- **Sessions expire**: if a cookie is used from a cloud server IP, LinkedIn may revoke it or ask for verification. The agent detects this, stops, and marks the session *Expired* so the user can paste a fresh one.
+- **UI changes**: LinkedIn and Naukri change their page markup often. The locators live in `backend/app/workers/*_worker.py` and may need updates.
+- **External applications** (jobs that send you to a company site) are skipped.
+- Scale: each user's run launches one headless Chromium. `MAX_CONCURRENT_USERS` (default 2) controls how many run in parallel inside the one-hour window, so size your instance accordingly (about 1 GB RAM per concurrent user).
+
+## License
+MIT

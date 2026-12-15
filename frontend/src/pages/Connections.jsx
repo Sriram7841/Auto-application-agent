@@ -1,0 +1,82 @@
+import { useEffect, useState } from 'react'
+import { api } from '../api'
+
+function SessionCard({ platform, title, connected, status, reload, guide }) {
+  const [val, setVal] = useState('')
+  const [msg, setMsg] = useState('')
+  const save = async () => {
+    setMsg('')
+    try { const r = await api(`/sessions/${platform}`, { method: 'POST', body: { cookies: val } }); setVal(''); setMsg(`Saved ${r.cookie_count} cookie(s) ✓`); reload() }
+    catch (e) { setMsg(e.message) }
+  }
+  const remove = async () => { await api(`/sessions/${platform}`, { method: 'DELETE' }); reload() }
+  const badge = !connected ? ['Not connected', 'bg-slate-100 text-slate-600'] : status === 'expired' ? ['Expired', 'bg-amber-100 text-amber-800'] : status === 'ok' ? ['Working', 'bg-emerald-100 text-emerald-800'] : ['Saved', 'bg-indigo-100 text-indigo-800']
+  return (
+    <div className="card space-y-3">
+      <div className="flex items-center justify-between"><h3 className="font-semibold">{title} session</h3>
+        <span className={`text-xs px-2 py-1 rounded-full ${badge[1]}`}>{badge[0]}</span></div>
+      <details className="text-sm text-slate-600"><summary className="cursor-pointer text-indigo-700">How to get it</summary>
+        <ol className="list-decimal ml-5 mt-2 space-y-1">{guide.map((g, i) => <li key={i}>{g}</li>)}</ol></details>
+      <textarea className="input h-24 font-mono text-xs" value={val} onChange={e => setVal(e.target.value)}
+        placeholder={platform === 'linkedin' ? 'li_at value, Cookie header, or cookies JSON' : 'Full Cookie header or cookies JSON export'} />
+      <div className="flex gap-2"><button className="btn-primary" disabled={!val} onClick={save}>Save session</button>
+        {connected && <button className="btn-ghost" onClick={remove}>Disconnect</button>}</div>
+      {msg && <p className="text-sm">{msg}</p>}
+    </div>
+  )
+}
+
+export default function Connections({ settings: s, reload }) {
+  const [profile, setProfile] = useState('')
+  const [msg, setMsg] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const loadProfile = () => api('/profile').then(r => setProfile(r.profile ? JSON.stringify(r.profile, null, 2) : '')).catch(() => {})
+  useEffect(() => { loadProfile() }, [])
+
+  const upload = async e => {
+    const file = e.target.files[0]; if (!file) return
+    const form = new FormData(); form.append('file', file)
+    setMsg('')
+    try { const r = await api('/resume', { method: 'POST', form }); setMsg(`Resume uploaded (${r.chars} characters read) ✓`); reload() }
+    catch (err) { setMsg(err.message) }
+  }
+  const sync = async () => {
+    setBusy(true); setMsg('Reading your resume and profiles… this can take a minute.')
+    try { const r = await api('/profile/sync', { method: 'POST' }); setProfile(JSON.stringify(r.profile, null, 2)); setMsg('Profile synced ✓' + (r.notes?.length ? ' — ' + r.notes.join('; ') : '')); reload() }
+    catch (e) { setMsg(e.message) } finally { setBusy(false) }
+  }
+  const saveProfile = async () => {
+    try { await api('/profile', { method: 'PUT', body: { profile: JSON.parse(profile) } }); setMsg('Profile saved ✓') }
+    catch (e) { setMsg(e.message.includes('JSON') ? 'Profile is not valid JSON' : e.message) }
+  }
+
+  if (!s) return <p className="text-slate-500">Loading…</p>
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-6 lg:grid-cols-2">
+        <SessionCard platform="linkedin" title="LinkedIn" connected={s.linkedin_connected} status={s.linkedin_session_status} reload={reload}
+          guide={['Log in to linkedin.com in Chrome on your computer.', 'Press F12 → Application → Cookies → https://www.linkedin.com.',
+            'Copy the value of the cookie named li_at (and optionally JSESSIONID) and paste it here.',
+            'Cookies expire or get revoked if LinkedIn sees unusual activity. If the badge turns "Expired", paste a fresh one.']} />
+        <SessionCard platform="naukri" title="Naukri" connected={s.naukri_connected} status={s.naukri_session_status} reload={reload}
+          guide={['Log in to naukri.com in Chrome.', 'F12 → Network tab → reload → click any request to www.naukri.com.',
+            'Under Request Headers copy the entire "cookie:" value and paste it here (or export cookies as JSON with a cookie-editor extension).']} />
+      </div>
+      <div className="card space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div><h3 className="font-semibold">Resume & candidate profile</h3>
+            <p className="text-sm text-slate-600">Resume: {s.resume_filename || 'none'} · Last sync: {s.profile_synced_at ? new Date(s.profile_synced_at).toLocaleString('en-IN') : 'never'} (auto-resyncs weekly)</p></div>
+          <div className="flex gap-2">
+            <label className="btn-ghost cursor-pointer">Upload PDF<input type="file" accept="application/pdf" className="hidden" onChange={upload} /></label>
+            <button className="btn-primary" disabled={busy || !s.has_api_key} onClick={sync}>{busy ? 'Syncing…' : 'Sync profile with AI'}</button>
+          </div>
+        </div>
+        {!s.has_api_key && <p className="text-sm text-amber-700">Add your API key first (AI & Preferences tab).</p>}
+        <textarea className="input h-96 font-mono text-xs" value={profile} onChange={e => setProfile(e.target.value)} placeholder="Your structured profile appears here after syncing. You can edit it." />
+        <button className="btn-ghost" disabled={!profile} onClick={saveProfile}>Save edits</button>
+        {msg && <p className="text-sm text-slate-700">{msg}</p>}
+      </div>
+    </div>
+  )
+}

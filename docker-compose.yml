@@ -1,0 +1,18 @@
+services:
+  app:
+    build: .
+    ports: ["8000:8000"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://autoapply:autoapply@db:5432/autoapply
+    depends_on: [db]
+    shm_size: "1gb"
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: autoapply
+      POSTGRES_PASSWORD: autoapply
+      POSTGRES_DB: autoapply
+    volumes: [pgdata:/var/lib/postgresql/data]
+volumes:
+  pgdata:
