@@ -13,12 +13,13 @@ from sqlalchemy.exc import IntegrityError
 
 from ..config import IST, get_settings
 from ..db import SessionLocal
-from ..models import Application, DailyUsage, RunLog, User, UserConfig
+from ..models import Application, DailyUsage, LLMKey, RunLog, User, UserConfig
 from ..security import decrypt, decrypt_json
 from ..workers import linkedin_worker, naukri_worker
 from ..workers.base import CheckpointError, new_context
 from ..workers.common import RunContext
-from .llm_engine import MERGE_SYSTEM, PROFILE_SYSTEM, BudgetExceeded, LLMEngine
+from .llm_engine import MERGE_SYSTEM, PROFILE_SYSTEM, BudgetExceeded
+from .llm_pool import LLMPool, build_pool
 
 log = logging.getLogger("autoapply")
 RUNNING: set[int] = set()
@@ -85,10 +86,20 @@ async def add_tokens(user_id: int, n: int):
         await db.commit()
 
 
-async def make_llm(db, cfg: UserConfig) -> LLMEngine:
-    key = decrypt(cfg.api_key_enc)
-    if not key:
-        raise ValueError("Add your LLM API key in Settings first")
+async def ensure_keys(db, cfg: UserConfig):
+    """Move a key saved with the old single-key settings into the multi-key table (once)."""
+    from sqlalchemy import func
+
+    n = (await db.execute(select(func.count()).select_from(LLMKey).where(LLMKey.user_id == cfg.user_id))).scalar()
+    if n == 0 and cfg.api_key_enc:
+        db.add(LLMKey(user_id=cfg.user_id, priority=1, label="Key 1", provider_choice=cfg.provider_choice or "auto",
+                      provider=cfg.provider, api_key_enc=cfg.api_key_enc, base_url=cfg.base_url, model=cfg.model,
+                      resolved_model=cfg.resolved_model, status="untested"))
+        await db.flush()
+
+
+async def make_llm(db, cfg: UserConfig, log_fn=None) -> LLMPool:
+    await ensure_keys(db, cfg)
     remaining = None  # 0 / empty budget = no limit
     if cfg.daily_token_budget and cfg.daily_token_budget > 0:
         used = await tokens_used_today(db, cfg.user_id)
@@ -96,8 +107,8 @@ async def make_llm(db, cfg: UserConfig) -> LLMEngine:
         if remaining <= 0:
             raise BudgetExceeded(f"Daily token budget reached ({used:,} of {cfg.daily_token_budget:,} tokens used today). "
                                  "Raise it or set 0 for no limit in AI & Preferences.")
-    base = cfg.base_url if (cfg.provider_choice == "custom" or cfg.provider == "custom") else ""
-    return LLMEngine(key, cfg.provider, cfg.model or cfg.resolved_model, base, budget_remaining=remaining)
+    await db.commit()
+    return await build_pool(db, cfg.user_id, remaining, log_fn)
 
 
 def _launch_args():
@@ -186,6 +197,7 @@ async def sync_profile(user_id: int) -> dict:
     finally:
         if llm:
             await add_tokens(user_id, llm.tokens_used)
+            await llm.flush()
 
 
 async def _save_profile(user_id: int, profile: dict):
@@ -222,7 +234,7 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
             cfg = await db.get(UserConfig, user_id)
             if not cfg:
                 raise ValueError("No settings saved")
-            llm = await make_llm(db, cfg)
+            llm = await make_llm(db, cfg, logline)
             profile_json = cfg.candidate_profile
             if not profile_json:
                 raise ValueError("No candidate profile yet - run 'Sync profile' first")
@@ -296,6 +308,8 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
     finally:
         tokens = llm.tokens_used if llm else 0
         await add_tokens(user_id, tokens)
+        if llm:
+            await llm.flush()
         async with SessionLocal() as db:
             run = await db.get(RunLog, run_id)
             run.finished_at = datetime.now(timezone.utc)

@@ -106,3 +106,27 @@ class DailyUsage(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     tokens: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class LLMKey(Base):
+    """One of a user's AI keys. Keys are tried in priority order; on quota/rate/auth errors the agent
+    switches to the next key automatically."""
+    __tablename__ = "llm_keys"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    priority: Mapped[int] = mapped_column(Integer, default=0)
+    label: Mapped[str] = mapped_column(String(80), default="")
+    provider_choice: Mapped[str] = mapped_column(String(32), default="auto")
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    api_key_enc: Mapped[str] = mapped_column(Text, default="")
+    base_url: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[str] = mapped_column(String(128), default="")  # user override
+    resolved_model: Mapped[str] = mapped_column(String(128), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    status: Mapped[str] = mapped_column(String(24), default="untested")  # ok | error | cooldown | untested
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    usage_day: Mapped[str] = mapped_column(String(10), default="")
+    tokens_today: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_total: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

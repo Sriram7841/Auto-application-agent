@@ -73,7 +73,9 @@ class BudgetExceeded(Exception):
 
 
 class LLMError(Exception):
-    pass
+    def __init__(self, msg: str, status: int = 0, raw: str = ""):
+        super().__init__(msg)
+        self.status, self.raw = status, raw
 
 
 def extract_json(text: str):
@@ -306,7 +308,7 @@ class LLMEngine:
             except Exception:
                 body = r.text[:600]
             log.warning("LLM %s/%s failed %s: %s", self.provider, self.model, r.status_code, body[:300])
-            raise LLMError(friendly_error(self.provider, r.status_code, body))
+            raise LLMError(friendly_error(self.provider, r.status_code, body), r.status_code, body)
 
 
 # ---------- Prompts ----------

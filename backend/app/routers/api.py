@@ -25,7 +25,7 @@ def iso(d):
     return d.isoformat()
 
 from ..db import get_db
-from ..models import Application, RunLog, User, UserConfig
+from ..models import Application, LLMKey, RunLog, User, UserConfig
 from ..security import create_token, current_user, decrypt, encrypt, encrypt_json
 from ..services import agent
 from ..services.llm_engine import PROVIDERS, LLMEngine, LLMError, resolve_key
@@ -106,10 +106,37 @@ async def me(user: User = Depends(current_user)):
     return {"email": user.email, "name": user.name, "picture": user.picture}
 
 
-def _settings_out(cfg: UserConfig, used: int) -> dict:
-    key = decrypt(cfg.api_key_enc)
-    return {
-        "provider": cfg.provider, "provider_label": PROVIDERS.get(cfg.provider, {}).get("label", ""),
+def _key_out(k: LLMKey) -> dict:
+    raw = decrypt(k.api_key_enc)
+    cool = k.cooldown_until
+    if cool is not None and cool.tzinfo is None:
+        cool = cool.replace(tzinfo=timezone.utc)
+    resting = bool(cool and cool > datetime.now(timezone.utc))
+    return {"id": k.id, "label": k.label, "priority": k.priority, "provider_choice": k.provider_choice,
+            "provider": k.provider, "provider_label": PROVIDERS.get(k.provider, {}).get("label", k.provider or "Unknown"),
+            "hint": ("…" + raw[-4:]) if raw else "", "model": k.model, "resolved_model": k.resolved_model,
+            "base_url": k.base_url, "enabled": k.enabled,
+            "status": "cooldown" if resting else ("ok" if k.status == "cooldown" else k.status),
+            "cooldown_until": iso(cool) if resting else None, "last_error": k.last_error,
+            "tokens_today": k.tokens_today if k.usage_day == datetime.now(timezone.utc).date().isoformat() else 0,
+            "tokens_total": k.tokens_total}
+
+
+async def _keys(db: AsyncSession, user_id: int) -> list[LLMKey]:
+    cfg = await db.get(UserConfig, user_id)
+    if cfg:
+        await agent.ensure_keys(db, cfg)
+    rows = await db.execute(select(LLMKey).where(LLMKey.user_id == user_id).order_by(LLMKey.priority, LLMKey.id))
+    return list(rows.scalars())
+
+
+def _settings_out(cfg: UserConfig, used: int, keys: list | None = None) -> dict:
+    keys = keys or []
+    first = keys[0] if keys else None
+    key = decrypt(first.api_key_enc) if first else decrypt(cfg.api_key_enc)
+    return {"keys": [_key_out(k) for k in keys], "key_count": len(keys),
+        "provider": first.provider if first else cfg.provider,
+        "provider_label": PROVIDERS.get(first.provider if first else cfg.provider, {}).get("label", ""),
         "provider_choice": cfg.provider_choice or "auto", "resolved_model": cfg.resolved_model,
         "key_status": cfg.key_status,
         "has_api_key": bool(key), "api_key_hint": ("…" + key[-4:]) if key else "",
@@ -135,8 +162,9 @@ def _settings_out(cfg: UserConfig, used: int) -> dict:
 @router.get("/settings")
 async def get_settings_ep(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     cfg = await _cfg(db, user)
+    keys = await _keys(db, user.id)
     await db.commit()
-    return _settings_out(cfg, await agent.tokens_used_today(db, user.id))
+    return _settings_out(cfg, await agent.tokens_used_today(db, user.id), keys)
 
 
 class SettingsIn(BaseModel):
@@ -189,56 +217,173 @@ async def put_settings(body: SettingsIn, user: User = Depends(current_user), db:
         cfg.base_url = ""  # a stray Base URL must never hijack a normal key
     if cfg.daily_token_budget is None or cfg.daily_token_budget < 0:
         cfg.daily_token_budget = 0
-    llm_changed = bool(key) or any(k in data for k in ("provider_choice", "base_url", "model"))
-    if key:
-        cfg.api_key_enc = encrypt(key.strip())
-    if llm_changed and cfg.api_key_enc:
-        await _resolve_llm(cfg)
+    if key:  # legacy single-key field: add it as another key in the failover list
+        await _add_key(db, user.id, key, cfg.provider_choice, cfg.model, cfg.base_url)
     await db.commit()
-    return _settings_out(cfg, await agent.tokens_used_today(db, user.id))
+    keys = await _keys(db, user.id)
+    await db.commit()
+    return _settings_out(cfg, await agent.tokens_used_today(db, user.id), keys)
 
 
-async def _resolve_llm(cfg: UserConfig) -> bool:
-    """Detect provider + pick a working model for the saved key. Stores a friendly error in key_status."""
-    choice = cfg.provider_choice or "auto"
+async def _resolve(k: LLMKey) -> bool:
+    """Detect provider + a working model for one key. Stores a friendly error on the key."""
+    choice = k.provider_choice or "auto"
+    if choice != "custom":
+        k.base_url = ""
     try:
-        if choice != "custom":
-            cfg.base_url = ""
-        r = await resolve_key(decrypt(cfg.api_key_enc), "" if choice == "auto" else choice, cfg.model, cfg.base_url)
-        cfg.provider, cfg.resolved_model, cfg.key_status = r["provider"], r["model"], ""
+        r = await resolve_key(decrypt(k.api_key_enc), "" if choice == "auto" else choice, k.model, k.base_url)
+        k.provider, k.resolved_model, k.last_error = r["provider"], r["model"], ""
+        k.status, k.cooldown_until = "untested", None
         if r["base_url"]:
-            cfg.base_url = r["base_url"]
+            k.base_url = r["base_url"]
+        if not k.label or k.label.startswith("Key "):
+            k.label = PROVIDERS[r["provider"]]["label"].split(" (")[0]
         return True
     except LLMError as e:
-        cfg.key_status = str(e)
+        k.status, k.last_error = "error", str(e)
         return False
-    except Exception as e:  # network trouble etc.
-        cfg.key_status = f"Could not reach the provider: {e}"[:300]
+    except Exception as e:
+        k.status, k.last_error = "error", f"Could not reach the provider: {e}"[:300]
         return False
+
+
+async def _test(k: LLMKey) -> dict:
+    if not await _resolve(k):
+        return {"ok": False, "error": k.last_error}
+    try:
+        eng = LLMEngine(decrypt(k.api_key_enc), k.provider, k.model or k.resolved_model, k.base_url)
+        await eng.complete_json("You are a health check.", 'Return {"ok": true}', max_tokens=50)
+        k.status, k.last_error, k.cooldown_until = "ok", "", None
+        return {"ok": True, "provider_label": PROVIDERS[eng.provider]["label"], "model": eng.model}
+    except Exception as e:
+        from ..services.llm_pool import classify
+        kind, cool = classify(e)
+        k.last_error = str(e)[:400]
+        if kind in ("rate_limit", "quota_daily", "billing", "server", "network") and cool:
+            k.status, k.cooldown_until = "cooldown", datetime.now(timezone.utc) + cool
+        else:
+            k.status = "error"
+        return {"ok": False, "error": str(e)}
+
+
+async def _add_key(db, user_id: int, api_key: str, provider_choice: str = "auto", model: str = "",
+                   base_url: str = "", label: str = "") -> LLMKey:
+    keys = await _keys(db, user_id)
+    raw = api_key.strip()
+    for k in keys:  # same key pasted twice: update instead of duplicating
+        if decrypt(k.api_key_enc) == raw:
+            k.provider_choice, k.model, k.base_url = provider_choice or "auto", model or "", base_url or ""
+            await _test(k)
+            return k
+    if len(keys) >= 20:
+        raise HTTPException(400, "Up to 20 keys per account")
+    k = LLMKey(user_id=user_id, priority=(max([x.priority for x in keys]) + 1) if keys else 1,
+               label=label or f"Key {len(keys) + 1}", provider_choice=provider_choice or "auto",
+               api_key_enc=encrypt(raw), base_url=base_url or "", model=model or "")
+    db.add(k)
+    await db.flush()
+    await _test(k)
+    return k
+
+
+class KeyIn(BaseModel):
+    api_key: str
+    provider_choice: str = "auto"
+    model: str = ""
+    base_url: str = ""
+    label: str = ""
+
+
+class KeyPatch(BaseModel):
+    label: str | None = None
+    model: str | None = None
+    enabled: bool | None = None
+    move: str | None = None  # "up" | "down"
+
+
+async def _own_key(db, user: User, key_id: int) -> LLMKey:
+    k = await db.get(LLMKey, key_id)
+    if not k or k.user_id != user.id:
+        raise HTTPException(404, "Key not found")
+    return k
+
+
+@router.get("/llm-keys")
+async def list_keys(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    keys = await _keys(db, user.id)
+    await db.commit()
+    return [_key_out(k) for k in keys]
+
+
+@router.post("/llm-keys")
+async def add_key(body: KeyIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    if not body.api_key.strip():
+        raise HTTPException(400, "Paste an API key")
+    if body.provider_choice not in ("auto", *PROVIDERS.keys()):
+        raise HTTPException(400, "Unknown provider")
+    k = await _add_key(db, user.id, body.api_key, body.provider_choice, body.model.strip(),
+                       body.base_url.strip() if body.provider_choice == "custom" else "", body.label.strip())
+    await db.commit()
+    return _key_out(k)
+
+
+@router.patch("/llm-keys/{key_id}")
+async def patch_key(key_id: int, body: KeyPatch, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    k = await _own_key(db, user, key_id)
+    if body.label is not None:
+        k.label = body.label.strip()[:80]
+    if body.enabled is not None:
+        k.enabled = body.enabled
+    if body.model is not None and body.model.strip() != k.model:
+        k.model = body.model.strip()
+        await _test(k)
+    if body.move in ("up", "down"):
+        keys = await _keys(db, user.id)
+        i = [x.id for x in keys].index(k.id)
+        j = i - 1 if body.move == "up" else i + 1
+        if 0 <= j < len(keys):
+            keys[i], keys[j] = keys[j], keys[i]
+        for n, x in enumerate(keys, 1):
+            x.priority = n
+    await db.commit()
+    return [_key_out(x) for x in await _keys(db, user.id)]
+
+
+@router.post("/llm-keys/{key_id}/test")
+async def test_key(key_id: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    k = await _own_key(db, user, key_id)
+    res = await _test(k)
+    await db.commit()
+    return {**res, "key": _key_out(k)}
+
+
+@router.delete("/llm-keys/{key_id}")
+async def delete_key(key_id: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    k = await _own_key(db, user, key_id)
+    await db.delete(k)
+    cfg = await db.get(UserConfig, user.id)
+    if cfg and cfg.api_key_enc and decrypt(cfg.api_key_enc) == decrypt(k.api_key_enc):
+        cfg.api_key_enc = ""  # don't let the legacy field re-create it
+    await db.commit()
+    return [_key_out(x) for x in await _keys(db, user.id)]
 
 
 @router.post("/settings/test-llm")
 async def test_llm(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    cfg = await _cfg(db, user)
-    key = decrypt(cfg.api_key_enc)
-    if not key:
+    """Tests every enabled key; succeeds if at least one works (the failover chain is usable)."""
+    keys = [k for k in await _keys(db, user.id) if k.enabled]
+    if not keys:
         raise HTTPException(400, "No API key saved")
-    ok = await _resolve_llm(cfg)
+    results = []
+    for k in keys:
+        r = await _test(k)
+        results.append({"label": k.label, **r})
     await db.commit()
-    if not ok:
-        raise HTTPException(400, cfg.key_status)
-    try:
-        llm = LLMEngine(key, cfg.provider, cfg.model or cfg.resolved_model, cfg.base_url)
-        out = await llm.complete_json("You are a health check.", 'Return {"ok": true}', max_tokens=50)
-        await agent.add_tokens(user.id, llm.tokens_used)
-        cfg.key_status = ""
-        await db.commit()
-        return {"ok": True, "provider": llm.provider, "provider_label": PROVIDERS[llm.provider]["label"],
-                "model": llm.model, "response": out}
-    except Exception as e:
-        cfg.key_status = str(e)[:400]
-        await db.commit()
-        raise HTTPException(400, str(e))
+    working = [r for r in results if r["ok"]]
+    if not working:
+        raise HTTPException(400, "No key works: " + " | ".join(f"{r['label']}: {r.get('error', '')[:120]}" for r in results))
+    return {"ok": True, "working": len(working), "total": len(results), "results": results,
+            "provider_label": working[0]["provider_label"], "model": working[0]["model"]}
 
 
 class SessionIn(BaseModel):
@@ -283,7 +428,7 @@ async def upload_resume(file: UploadFile = File(...), user: User = Depends(curre
     cfg = await _cfg(db, user)
     cfg.resume_bytes, cfg.resume_filename, cfg.resume_text = data, file.filename or "resume.pdf", text
     await db.commit()
-    auto = bool(cfg.api_key_enc) and not cfg.key_status and not agent.sync_running(user.id)
+    auto = bool(await _keys(db, user.id)) and not agent.sync_running(user.id)
     if auto:  # build the profile straight away in the background
         agent._set_sync(user.id, state="running", step="Starting", error=None, notes=[])
         _spawn(_sync_bg(user.id))
@@ -373,7 +518,7 @@ async def runs(user: User = Depends(current_user), db: AsyncSession = Depends(ge
 
 @router.delete("/account")
 async def delete_account(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    for model in (Application, RunLog):
+    for model in (Application, RunLog, LLMKey):
         rows = await db.execute(select(model).where(model.user_id == user.id))
         for r in rows.scalars():
             await db.delete(r)
