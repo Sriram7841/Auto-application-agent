@@ -89,10 +89,15 @@ async def make_llm(db, cfg: UserConfig) -> LLMEngine:
     key = decrypt(cfg.api_key_enc)
     if not key:
         raise ValueError("Add your LLM API key in Settings first")
-    remaining = max(0, cfg.daily_token_budget - await tokens_used_today(db, cfg.user_id))
-    if remaining <= 0:
-        raise BudgetExceeded("Daily token budget already used")
-    return LLMEngine(key, cfg.provider, cfg.model or cfg.resolved_model, cfg.base_url, budget_remaining=remaining)
+    remaining = None  # 0 / empty budget = no limit
+    if cfg.daily_token_budget and cfg.daily_token_budget > 0:
+        used = await tokens_used_today(db, cfg.user_id)
+        remaining = cfg.daily_token_budget - used
+        if remaining <= 0:
+            raise BudgetExceeded(f"Daily token budget reached ({used:,} of {cfg.daily_token_budget:,} tokens used today). "
+                                 "Raise it or set 0 for no limit in AI & Preferences.")
+    base = cfg.base_url if (cfg.provider_choice == "custom" or cfg.provider == "custom") else ""
+    return LLMEngine(key, cfg.provider, cfg.model or cfg.resolved_model, base, budget_remaining=remaining)
 
 
 def _launch_args():

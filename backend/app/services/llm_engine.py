@@ -46,7 +46,7 @@ PREFIXES = [("AIza", "gemini"), ("sk-ant-", "anthropic"), ("sk-or-", "openrouter
             ("sk-proj-", "openai"), ("sk-svcacct-", "openai")]
 # For keys whose prefix is shared or missing, probe these in order
 PROBE_SK = ["openai", "deepseek", "together"]
-PROBE_ANY = ["mistral", "together", "openai", "groq", "deepseek"]
+PROBE_ANY = ["gemini", "anthropic", "mistral", "together", "openai", "groq", "deepseek", "openrouter"]
 NON_CHAT = re.compile(r"embed|tts|whisper|audio|image|vision-preview|dall-e|moderation|transcribe|realtime|search|"
                       r"guard|rerank|live|computer-use|codex|instruct-0|babbage|davinci|veo|imagen|aqa|learnlm|gemma", re.I)
 
@@ -105,8 +105,17 @@ def friendly_error(provider: str, status: int, body: str) -> str:
 async def _list_models(client: httpx.AsyncClient, provider: str, key: str, base: str) -> list[str] | None:
     """Returns model ids, [] if listing isn't supported, or None if the key is rejected."""
     try:
+        return await _list_models_inner(client, provider, key, base)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:  # timeouts, non-JSON pages, odd shapes
+        log.warning("model list for %s failed: %s", provider, str(e)[:200])
+        return []
+
+
+async def _list_models_inner(client: httpx.AsyncClient, provider: str, key: str, base: str) -> list[str] | None:
+    if True:
         if provider == "gemini":
             r = await client.get(f"{base}/models", headers={"x-goog-api-key": key}, params={"pageSize": 200})
+            log.info("probe gemini -> %s", r.status_code)
             if r.status_code in (400, 401, 403):
                 return None
             r.raise_for_status()
@@ -120,6 +129,7 @@ async def _list_models(client: httpx.AsyncClient, provider: str, key: str, base:
             r.raise_for_status()
             return [m["id"] for m in r.json().get("data", [])]
         r = await client.get(f"{base}/models", headers={"Authorization": f"Bearer {key}"})
+        log.info("probe %s -> %s", provider, r.status_code)
         if r.status_code in (401, 403):
             return None
         if r.status_code >= 400:
@@ -127,8 +137,6 @@ async def _list_models(client: httpx.AsyncClient, provider: str, key: str, base:
         data = r.json()
         items = data.get("data", data if isinstance(data, list) else [])
         return [m.get("id") for m in items if isinstance(m, dict) and m.get("id")]
-    except httpx.HTTPError:
-        return []
 
 
 def _version_key(mid: str):
@@ -161,7 +169,7 @@ async def resolve_key(api_key: str, provider: str = "", model: str = "", base_ur
     if not key:
         raise LLMError("Paste an API key first")
     async with httpx.AsyncClient(timeout=25) as c:
-        if base_url or provider == "custom":
+        if provider == "custom":
             if not base_url:
                 raise LLMError("Custom provider needs a Base URL (OpenAI-compatible, ending in /v1)")
             models = await _list_models(c, "custom", key, base_url.rstrip("/"))

@@ -185,6 +185,10 @@ async def put_settings(body: SettingsIn, user: User = Depends(current_user), db:
     cfg.max_per_platform = max(0, min(100, cfg.max_per_platform))
     if cfg.provider_choice not in ("auto", *PROVIDERS.keys()):
         cfg.provider_choice = "auto"
+    if cfg.provider_choice != "custom":
+        cfg.base_url = ""  # a stray Base URL must never hijack a normal key
+    if cfg.daily_token_budget is None or cfg.daily_token_budget < 0:
+        cfg.daily_token_budget = 0
     llm_changed = bool(key) or any(k in data for k in ("provider_choice", "base_url", "model"))
     if key:
         cfg.api_key_enc = encrypt(key.strip())
@@ -198,6 +202,8 @@ async def _resolve_llm(cfg: UserConfig) -> bool:
     """Detect provider + pick a working model for the saved key. Stores a friendly error in key_status."""
     choice = cfg.provider_choice or "auto"
     try:
+        if choice != "custom":
+            cfg.base_url = ""
         r = await resolve_key(decrypt(cfg.api_key_enc), "" if choice == "auto" else choice, cfg.model, cfg.base_url)
         cfg.provider, cfg.resolved_model, cfg.key_status = r["provider"], r["model"], ""
         if r["base_url"]:
@@ -292,6 +298,13 @@ async def _sync_bg(user_id: int):
         await agent.sync_profile(user_id)
     except Exception:
         pass  # error is kept in SYNC_STATUS for the UI
+
+
+@router.get("/resume/preview")
+async def resume_preview(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    cfg = await _cfg(db, user)
+    text = (cfg.resume_text or "").strip()
+    return {"filename": cfg.resume_filename, "chars": len(text), "text": text[:4000]}
 
 
 @router.post("/profile/sync")

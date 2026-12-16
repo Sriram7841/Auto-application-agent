@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import ProfilePreview from './ProfilePreview.jsx'
 
 function SessionCard({ platform, title, connected, status, reload, guide }) {
   const [val, setVal] = useState('')
@@ -32,6 +33,12 @@ export default function Connections({ settings: s, reload }) {
   const [busy, setBusy] = useState(false)
 
   const [sync, setSync] = useState(null)
+  const [editJson, setEditJson] = useState(false)
+  const [resume, setResume] = useState(null)
+  const loadResume = () => api('/resume/preview').then(setResume).catch(() => {})
+  useEffect(() => { loadResume() }, [])
+  let parsed = null
+  try { parsed = profile ? JSON.parse(profile) : null } catch { parsed = null }
   const loadProfile = () => api('/profile').then(r => setProfile(r.profile ? JSON.stringify(r.profile, null, 2) : '')).catch(() => {})
   useEffect(() => { loadProfile(); api('/profile/sync-status').then(setSync).catch(() => {}) }, [])
 
@@ -57,7 +64,7 @@ export default function Connections({ settings: s, reload }) {
       const r = await api('/resume', { method: 'POST', form })
       setMsg(r.warning || (r.sync_started ? `Resume uploaded ✓ — building your profile now…` : `Resume uploaded (${r.chars} characters read) ✓`))
       if (r.sync_started) { setBusy(true); setSync({ state: 'running', step: 'Reading your resume with AI' }) }
-      reload()
+      reload(); loadResume()
     }
     catch (err) { setMsg(err.message) }
   }
@@ -97,9 +104,21 @@ export default function Connections({ settings: s, reload }) {
         {running && <div className="flex items-center gap-3 rounded-lg bg-indigo-50 border border-indigo-200 px-3 py-2 text-sm text-indigo-800">
           <span className="h-4 w-4 rounded-full border-2 border-indigo-600 border-t-transparent animate-spin" />
           <span>{sync.step || 'Working…'} <span className="text-indigo-500">— runs in the background, you can leave this page.</span></span></div>}
-        <textarea className="input h-96 font-mono text-xs" value={profile} onChange={e => setProfile(e.target.value)} placeholder="Your structured profile appears here after syncing. You can edit it." />
-        <button className="btn-ghost" disabled={!profile} onClick={saveProfile}>Save edits</button>
-        {msg && <p className="text-sm text-slate-700">{msg}</p>}
+        {msg && <p className={`text-sm ${/fail|error|rejected|could not|invalid|⚠/i.test(msg) ? 'text-red-600' : 'text-slate-700'}`}>{msg}</p>}
+        {sync?.state === 'error' && !running && <p className="text-sm text-red-600">⚠ {sync.error}</p>}
+
+        {resume?.chars > 0 && <details className="rounded-lg border border-slate-200 p-3">
+          <summary className="cursor-pointer text-sm font-medium">📄 Text read from your resume ({resume.chars.toLocaleString()} characters) — tap to preview</summary>
+          <pre className="mt-2 text-xs whitespace-pre-wrap text-slate-700 max-h-72 overflow-auto">{resume.text}</pre>
+        </details>}
+
+        {parsed && !editJson && <ProfilePreview p={parsed} />}
+        {!parsed && !running && <p className="text-sm text-slate-500">Your profile preview appears here after syncing.</p>}
+        {(editJson || (profile && !parsed)) && <textarea className="input h-96 font-mono text-xs" value={profile} onChange={e => setProfile(e.target.value)} />}
+        {profile && <div className="flex gap-2">
+          <button className="btn-ghost" onClick={() => setEditJson(!editJson)}>{editJson ? 'Show preview' : 'Edit details (JSON)'}</button>
+          {editJson && <button className="btn-primary" onClick={async () => { await saveProfile(); setEditJson(false) }}>Save edits</button>}
+        </div>}
       </div>
     </div>
   )
