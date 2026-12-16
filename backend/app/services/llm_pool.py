@@ -17,7 +17,9 @@ log = logging.getLogger("autoapply.pool")
 
 def classify(e: Exception) -> tuple[str, timedelta | None]:
     """Returns (kind, cooldown). cooldown None = disable until the user re-tests the key."""
-    if isinstance(e, (httpx.TimeoutException, httpx.TransportError)):
+    if isinstance(e, httpx.TimeoutException):
+        return "timeout", timedelta(minutes=5)
+    if isinstance(e, httpx.TransportError):
         return "network", timedelta(minutes=1)
     if not isinstance(e, LLMError):
         return "unknown", timedelta(minutes=2)

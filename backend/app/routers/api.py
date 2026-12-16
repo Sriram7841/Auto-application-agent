@@ -251,7 +251,7 @@ async def _test(k: LLMKey) -> dict:
     if not await _resolve(k):
         return {"ok": False, "error": k.last_error}
     try:
-        eng = LLMEngine(decrypt(k.api_key_enc), k.provider, k.model or k.resolved_model, k.base_url)
+        eng = LLMEngine(decrypt(k.api_key_enc), k.provider, k.model or k.resolved_model, k.base_url, timeout=25)
         await eng.complete_json("You are a health check.", 'Return {"ok": true}', max_tokens=50)
         k.status, k.last_error, k.cooldown_until = "ok", "", None
         return {"ok": True, "provider_label": PROVIDERS[eng.provider]["label"], "model": eng.model}
@@ -273,7 +273,8 @@ async def _add_key(db, user_id: int, api_key: str, provider_choice: str = "auto"
     for k in keys:  # same key pasted twice: update instead of duplicating
         if decrypt(k.api_key_enc) == raw:
             k.provider_choice, k.model, k.base_url = provider_choice or "auto", model or "", base_url or ""
-            await _test(k)
+            if await _resolve(k):
+                k.status = "ok"
             return k
     if len(keys) >= 20:
         raise HTTPException(400, "Up to 20 keys per account")
@@ -282,7 +283,8 @@ async def _add_key(db, user_id: int, api_key: str, provider_choice: str = "auto"
                api_key_enc=encrypt(raw), base_url=base_url or "", model=model or "")
     db.add(k)
     await db.flush()
-    await _test(k)
+    if await _resolve(k):  # fast: one model-list request validates the key and picks a model
+        k.status = "ok"
     return k
 
 
@@ -336,7 +338,8 @@ async def patch_key(key_id: int, body: KeyPatch, user: User = Depends(current_us
         k.enabled = body.enabled
     if body.model is not None and body.model.strip() != k.model:
         k.model = body.model.strip()
-        await _test(k)
+        if await _resolve(k):
+            k.status = "ok"
     if body.move in ("up", "down"):
         keys = await _keys(db, user.id)
         i = [x.id for x in keys].index(k.id)

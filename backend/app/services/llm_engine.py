@@ -150,6 +150,9 @@ def pick_model(provider: str, models: list[str]) -> str:
     meta = PROVIDERS[provider]
     chat = [m for m in models if not NON_CHAT.search(m)]
     if provider == "gemini":
+        for pref in meta["prefer"]:  # known fast, stable models first
+            if pref in chat:
+                return pref
         flash = [m for m in chat if "flash" in m and "lite" not in m and "exp" not in m]
         stable = [m for m in flash if "preview" not in m] or flash
         if stable:
@@ -170,7 +173,7 @@ async def resolve_key(api_key: str, provider: str = "", model: str = "", base_ur
     key = (api_key or "").strip()
     if not key:
         raise LLMError("Paste an API key first")
-    async with httpx.AsyncClient(timeout=25) as c:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)) as c:
         if provider == "custom":
             if not base_url:
                 raise LLMError("Custom provider needs a Base URL (OpenAI-compatible, ending in /v1)")
@@ -206,7 +209,8 @@ async def resolve_key(api_key: str, provider: str = "", model: str = "", base_ur
 
 class LLMEngine:
     def __init__(self, api_key: str, provider: str = "", model: str = "", base_url: str = "",
-                 budget_remaining: int | None = None):
+                 budget_remaining: int | None = None, timeout: float = 60):
+        self.timeout = timeout
         self.api_key = api_key.strip()
         self.provider = provider if provider in PROVIDERS else detect_provider(api_key, base_url)
         meta = PROVIDERS[self.provider]
@@ -242,7 +246,7 @@ class LLMEngine:
 
     async def complete(self, system: str, user: str, want_json: bool = True, max_tokens: int = 2048) -> str:
         self._check_budget()
-        async with httpx.AsyncClient(timeout=120) as c:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=10)) as c:
             if self.provider == "gemini":
                 gen = {"temperature": 0.2, "maxOutputTokens": max_tokens}
                 if want_json:

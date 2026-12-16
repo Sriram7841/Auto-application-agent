@@ -7,7 +7,7 @@ export const PROVIDERS = [['auto', 'Auto-detect from key (recommended)'], ['gemi
   ['perplexity', 'Perplexity'], ['custom', 'Other (OpenAI-compatible Base URL)']]
 
 const BADGE = {
-  ok: ['Working', 'bg-emerald-100 text-emerald-800'],
+  ok: ['Key OK', 'bg-emerald-100 text-emerald-800'],
   untested: ['Not tested', 'bg-slate-100 text-slate-600'],
   cooldown: ['Resting', 'bg-amber-100 text-amber-800'],
   error: ['Not working', 'bg-red-100 text-red-700'],
@@ -56,7 +56,7 @@ export default function KeysCard({ settings, onKeys }) {
   const [nk, setNk] = useState({ api_key: '', provider_choice: 'auto', base_url: '', model: '' })
   const [msg, setMsg] = useState(null)
   const add = async () => {
-    setBusy(true); setMsg({ ok: true, t: 'Checking your key…' })
+    setBusy(true); setMsg({ ok: true, t: 'Checking your key (a second or two)…' })
     try {
       const k = await api('/llm-keys', { method: 'POST', body: nk })
       setMsg(k.status === 'ok' ? { ok: true, t: `✓ Added — ${k.provider_label} · ${k.resolved_model || k.model}` } : { ok: false, t: '⚠ Added, but: ' + k.last_error })
@@ -86,7 +86,7 @@ export default function KeysCard({ settings, onKeys }) {
           placeholder="Paste key: AIza… · sk-… · sk-ant-… · xai-… · gsk_… · sk-or-…" />
         {nk.provider_choice === 'custom' && <input className="input" value={nk.base_url} onChange={e => setNk({ ...nk, base_url: e.target.value })} placeholder="Base URL, e.g. https://api.example.com/v1" />}
         <input className="input" value={nk.model} onChange={e => setNk({ ...nk, model: e.target.value })} placeholder="Model (optional — picked automatically)" />
-        <button className="btn-primary w-full" disabled={busy || !nk.api_key.trim()} onClick={add}>{busy ? 'Checking…' : 'Add & test key'}</button>
+        <button className="btn-primary w-full" disabled={busy || !nk.api_key.trim()} onClick={add}>{busy ? 'Checking…' : 'Add key'}</button>
         {msg && <div className={`text-sm rounded-lg px-3 py-2 ${msg.ok ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-red-50 text-red-700 border border-red-200'}`}>{msg.t}</div>}
       </div>
     </div>
