@@ -122,6 +122,8 @@ class LLMKey(Base):
     base_url: Mapped[str] = mapped_column(Text, default="")
     model: Mapped[str] = mapped_column(String(128), default="")  # user override
     resolved_model: Mapped[str] = mapped_column(String(128), default="")
+    models_json: Mapped[str] = mapped_column(Text, default="")  # ranked chat models this key can use
+    model_cooldowns_json: Mapped[str] = mapped_column(Text, default="")  # {model: iso time}
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     status: Mapped[str] = mapped_column(String(24), default="untested")  # ok | error | cooldown | untested
     last_error: Mapped[str] = mapped_column(Text, default="")

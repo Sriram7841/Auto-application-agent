@@ -116,10 +116,19 @@ def _key_out(k: LLMKey) -> dict:
             "provider": k.provider, "provider_label": PROVIDERS.get(k.provider, {}).get("label", k.provider or "Unknown"),
             "hint": ("…" + raw[-4:]) if raw else "", "model": k.model, "resolved_model": k.resolved_model,
             "base_url": k.base_url, "enabled": k.enabled,
+            "models": _models_view(k),
             "status": "cooldown" if resting else ("ok" if k.status == "cooldown" else k.status),
             "cooldown_until": iso(cool) if resting else None, "last_error": k.last_error,
             "tokens_today": k.tokens_today if k.usage_day == datetime.now(timezone.utc).date().isoformat() else 0,
             "tokens_total": k.tokens_total}
+
+
+def _models_view(k: LLMKey) -> list[dict]:
+    from ..services.llm_pool import _load, _models_of, _resting
+    now = datetime.now(timezone.utc)
+    cds = _load(k.model_cooldowns_json)
+    return [{"name": m, "resting": _resting(cds, m, now), "until": cds.get(m) if _resting(cds, m, now) else None}
+            for m in _models_of(k) if m]
 
 
 async def _keys(db: AsyncSession, user_id: int) -> list[LLMKey]:
@@ -233,7 +242,8 @@ async def _resolve(k: LLMKey) -> bool:
     try:
         r = await resolve_key(decrypt(k.api_key_enc), "" if choice == "auto" else choice, k.model, k.base_url)
         k.provider, k.resolved_model, k.last_error = r["provider"], r["model"], ""
-        k.status, k.cooldown_until = "untested", None
+        k.models_json = json.dumps(r.get("models") or [r["model"]])
+        k.status, k.cooldown_until, k.model_cooldowns_json = "untested", None, ""
         if r["base_url"]:
             k.base_url = r["base_url"]
         if not k.label or k.label.startswith("Key "):

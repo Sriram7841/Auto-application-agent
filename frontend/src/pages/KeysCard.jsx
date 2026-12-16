@@ -30,10 +30,14 @@ function KeyRow({ k, i, n, onChange, busy, setBusy }) {
         <span className="w-6 h-6 rounded-full bg-indigo-600 text-white text-xs font-bold grid place-items-center shrink-0">{i + 1}</span>
         <div className="min-w-0 flex-1">
           <div className="font-medium text-sm truncate">{k.label || k.provider_label} <span className="text-slate-400 font-mono">{k.hint}</span></div>
-          <div className="text-xs text-slate-500 truncate">{k.provider_label} · {k.model || k.resolved_model || 'auto model'} · {k.tokens_today.toLocaleString()} tokens today</div>
+          <div className="text-xs text-slate-500 truncate">{k.provider_label} · {(k.models || []).length > 1 ? `${k.models.length} models` : (k.model || k.resolved_model || 'auto model')} · {k.tokens_today.toLocaleString()} tokens today</div>
         </div>
         <span className={`text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${cls}`}>{b}</span>
       </div>
+      {(k.models || []).length > 0 && <div className="flex flex-wrap gap-1">
+        {k.models.map((m, j) => <span key={m.name} title={m.resting ? `Resting until ${new Date(m.until).toLocaleTimeString()}` : 'Available'}
+          className={`text-[11px] rounded-full px-2 py-0.5 border ${m.resting ? 'border-amber-300 bg-amber-50 text-amber-700 line-through' : j === 0 ? 'border-indigo-300 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white text-slate-600'}`}>{j + 1}. {m.name}</span>)}
+      </div>}
       {k.status === 'cooldown' && k.cooldown_until && <p className="text-xs text-amber-700">Out of quota/rate-limited — resting until {new Date(k.cooldown_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Other keys are used meanwhile.</p>}
       {k.status === 'error' && k.last_error && <p className="text-xs text-red-600">{k.last_error}</p>}
       {msg && <p className={`text-xs ${msg.ok ? 'text-emerald-700' : 'text-red-600'}`}>{msg.t}</p>}
@@ -43,7 +47,7 @@ function KeyRow({ k, i, n, onChange, busy, setBusy }) {
         <button className="btn-ghost !px-2 !py-1 text-xs" disabled={busy} onClick={test}>Test</button>
         <button className="btn-ghost !px-2 !py-1 text-xs" disabled={busy} onClick={() => act(async () => onChange(await api(`/llm-keys/${k.id}`, { method: 'PATCH', body: { enabled: !k.enabled } })))}>{k.enabled ? 'Turn off' : 'Turn on'}</button>
         <button className="btn-ghost !px-2 !py-1 text-xs text-red-600" disabled={busy} onClick={() => { if (confirm('Remove this key?')) act(async () => onChange(await api(`/llm-keys/${k.id}`, { method: 'DELETE' }))) }}>Remove</button>
-        <input className="input !py-1 !text-xs flex-1 min-w-[120px]" value={model} onChange={e => setModel(e.target.value)} placeholder={k.resolved_model ? `model: auto (${k.resolved_model})` : 'model: auto'} />
+        <input className="input !py-1 !text-xs flex-1 min-w-[120px]" value={model} onChange={e => setModel(e.target.value)} placeholder="Pin one model (optional; blank = use all)" />
         {model !== k.model && <button className="btn-primary !px-2 !py-1 text-xs" disabled={busy} onClick={() => act(async () => { onChange(await api(`/llm-keys/${k.id}`, { method: 'PATCH', body: { model } })) })}>Save model</button>}
       </div>
     </li>
@@ -69,7 +73,7 @@ export default function KeysCard({ settings, onKeys }) {
     <div className="card space-y-4">
       <div>
         <h2 className="font-semibold">AI keys — automatic failover</h2>
-        <p className="text-sm text-slate-600 mt-1">Add keys from any providers. The agent uses #1 first; if it runs out of quota, hits a rate limit or fails, the <b>same request moves to the next key</b> without stopping the task. Exhausted keys rest and come back automatically.</p>
+        <p className="text-sm text-slate-600 mt-1">Add keys from any providers. Each key can use <b>all</b> its chat models. If a model runs out of quota or fails, the same request moves to the <b>next model on that key</b>, then to your <b>next key</b>, without stopping the task. Exhausted models rest and come back automatically.</p>
       </div>
       {keys.length > 0 ? (
         <>
@@ -85,7 +89,7 @@ export default function KeysCard({ settings, onKeys }) {
         <input className="input font-mono" type="password" autoComplete="off" value={nk.api_key} onChange={e => setNk({ ...nk, api_key: e.target.value })}
           placeholder="Paste key: AIza… · sk-… · sk-ant-… · xai-… · gsk_… · sk-or-…" />
         {nk.provider_choice === 'custom' && <input className="input" value={nk.base_url} onChange={e => setNk({ ...nk, base_url: e.target.value })} placeholder="Base URL, e.g. https://api.example.com/v1" />}
-        <input className="input" value={nk.model} onChange={e => setNk({ ...nk, model: e.target.value })} placeholder="Model (optional — picked automatically)" />
+        <input className="input" value={nk.model} onChange={e => setNk({ ...nk, model: e.target.value })} placeholder="Pin one model (optional; blank = use all its models)" />
         <button className="btn-primary w-full" disabled={busy || !nk.api_key.trim()} onClick={add}>{busy ? 'Checking…' : 'Add key'}</button>
         {msg && <div className={`text-sm rounded-lg px-3 py-2 ${msg.ok ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-red-50 text-red-700 border border-red-200'}`}>{msg.t}</div>}
       </div>

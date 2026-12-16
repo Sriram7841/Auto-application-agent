@@ -168,6 +168,34 @@ def pick_model(provider: str, models: list[str]) -> str:
     return chat[0] if chat else meta["fallback"]
 
 
+def rank_models(provider: str, models: list[str], limit: int = 8) -> list[str]:
+    """All usable chat models for a key, best/fastest first: the auto-picked one, then same family by
+    newest version (stable before preview), then the rest. Used for per-model failover."""
+    chat = [m for m in dict.fromkeys(models) if m and not NON_CHAT.search(m)]
+    if not chat:
+        return []
+    first = pick_model(provider, chat)
+
+    def score(m: str):
+        low = m.lower()
+        tier = 0
+        if provider == "gemini":
+            tier = 0 if ("flash" in low and "lite" not in low) else 1 if "pro" in low else 2 if "lite" in low else 3
+        elif provider == "anthropic":
+            tier = 0 if "haiku" in low else 1 if "sonnet" in low else 2
+        elif provider == "openai":
+            tier = 0 if "mini" in low else 1 if low.startswith(("gpt-5", "gpt-4.1", "gpt-4o")) else 2
+            if "nano" in low:
+                tier = 1
+        unstable = 1 if any(w in low for w in ("preview", "exp", "beta", "-0", "latest")) else 0
+        return (tier, unstable, [-x for x in _version_key(m)])
+
+    rest = sorted([m for m in chat if m != first], key=score)
+    if provider == "openrouter":
+        rest = [m for m in rest if m.endswith(":free")][:limit - 1]
+    return ([first] + rest)[:limit]
+
+
 async def resolve_key(api_key: str, provider: str = "", model: str = "", base_url: str = "") -> dict:
     """Work out provider + a working model for a key. Raises LLMError with a friendly message."""
     key = (api_key or "").strip()
@@ -183,7 +211,7 @@ async def resolve_key(api_key: str, provider: str = "", model: str = "", base_ur
             chosen = model or (models[0] if models else "")
             if not chosen:
                 raise LLMError("Enter a model name for your custom endpoint")
-            return {"provider": "custom", "model": chosen, "base_url": base_url.rstrip("/")}
+            return {"provider": "custom", "model": chosen, "base_url": base_url.rstrip("/"), "models": [chosen]}
 
         if provider and provider != "auto":
             candidates = [provider]
@@ -199,7 +227,9 @@ async def resolve_key(api_key: str, provider: str = "", model: str = "", base_ur
                 last = f"{PROVIDERS[prov]['label']} rejected this key"
                 continue
             chosen = model if model else (pick_model(prov, models) if models else PROVIDERS[prov]["fallback"])
-            return {"provider": prov, "model": chosen, "base_url": ""}
+            ranked = rank_models(prov, models) if models else []
+            ranked = [chosen] + [m for m in ranked if m != chosen]
+            return {"provider": prov, "model": chosen, "base_url": "", "models": ranked[:8]}
         if len(candidates) > 1:
             raise LLMError("Couldn't match this key to a known provider (tried: "
                            + ", ".join(PROVIDERS[p]["label"] for p in candidates)

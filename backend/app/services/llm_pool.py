@@ -1,6 +1,7 @@
 """Failover across a user's keys. Every request goes to the highest-priority healthy key; if it fails for
 quota, rate limit, billing, auth, model or server reasons, the same request is retried on the next key,
 so a task never fails just because one provider ran out."""
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -38,12 +39,19 @@ def classify(e: Exception) -> tuple[str, timedelta | None]:
     return "bad_request", timedelta(0)  # skip for this call only
 
 
+KEY_WIDE = {"auth", "billing", "network"}  # these affect every model on the key
+
+
 @dataclass
 class _Slot:
     key_id: int
     label: str
     engine: LLMEngine
     used: int = 0
+
+    @property
+    def sid(self):
+        return (self.key_id, self.engine.model)
 
 
 class LLMPool:
@@ -55,7 +63,8 @@ class LLMPool:
         self.slots = slots
         self.budget_remaining = budget_remaining
         self.log_fn = log_fn or (lambda m: None)
-        self.dead: set[int] = set()
+        self.dead: set = set()       # (key_id, model) slots out for this run
+        self.dead_keys: set[int] = set()
         self.active: _Slot | None = None
 
     @property
@@ -76,7 +85,7 @@ class LLMPool:
             raise BudgetExceeded("Daily token budget reached")
         errors = []
         for slot in self.slots:
-            if slot.key_id in self.dead or (skip and slot.key_id in skip):
+            if slot.key_id in self.dead_keys or slot.sid in self.dead or (skip and slot.sid in skip):
                 continue
             before = slot.engine.tokens_used
             try:
@@ -84,7 +93,7 @@ class LLMPool:
                 slot.used += slot.engine.tokens_used - before
                 if self.active is not slot:
                     if self.active is not None:
-                        self.log_fn(f"AI: switched to key '{slot.label}' ({slot.engine.provider} · {slot.engine.model})")
+                        self.log_fn(f"AI: switched to '{slot.label}' · {slot.engine.model}")
                     self.active = slot
                 return out
             except BudgetExceeded:
@@ -92,11 +101,16 @@ class LLMPool:
             except Exception as e:  # noqa: BLE001 - every failure moves on to the next key
                 slot.used += slot.engine.tokens_used - before
                 kind, cool = classify(e)
-                errors.append(f"{slot.label}: {str(e)[:140]}")
-                if kind != "bad_request":
-                    self.dead.add(slot.key_id)
-                    await _mark(slot.key_id, kind, str(e), cool)
+                errors.append(f"{slot.label}/{slot.engine.model}: {str(e)[:120]}")
+                if kind == "bad_request":
+                    continue
+                if kind in KEY_WIDE:
+                    self.dead_keys.add(slot.key_id)
                     self.log_fn(f"AI key '{slot.label}' unavailable ({kind}); trying the next key")
+                else:
+                    self.dead.add(slot.sid)
+                    self.log_fn(f"AI model {slot.engine.model} on '{slot.label}' unavailable ({kind}); trying the next model")
+                await _mark(slot.key_id, slot.engine.model, kind, str(e), cool)
         raise LLMError("All your AI keys failed for this request. " + " | ".join(errors[-4:]))
 
     async def complete_json(self, system: str, user: str, max_tokens: int = 2048) -> dict:
@@ -109,41 +123,81 @@ class LLMPool:
             except LLMError as e:  # model returned junk: ask the next key
                 last = e
                 if self.active:
-                    tried.add(self.active.key_id)
-                if len(tried) >= len([s for s in self.slots if s.key_id not in self.dead]):
+                    tried.add(self.active.sid)
+                if len(tried) >= len([s for s in self.slots if s.sid not in self.dead and s.key_id not in self.dead_keys]):
                     break
         raise last or LLMError("No valid JSON from any key")
 
     async def flush(self):
         """Persist per-key token usage."""
         today = datetime.now(timezone.utc).date().isoformat()
+        per_key: dict[int, int] = {}
+        for s in self.slots:
+            per_key[s.key_id] = per_key.get(s.key_id, 0) + s.used
         async with SessionLocal() as db:
-            for s in self.slots:
-                if not s.used:
+            for kid, used in per_key.items():
+                if not used:
                     continue
-                k = await db.get(LLMKey, s.key_id)
+                k = await db.get(LLMKey, kid)
                 if not k:
                     continue
                 if k.usage_day != today:
                     k.usage_day, k.tokens_today = today, 0
-                k.tokens_today += s.used
-                k.tokens_total += s.used
-                if s.key_id not in self.dead:
-                    k.status, k.last_error = "ok", ""
+                k.tokens_today += used
+                k.tokens_total += used
+                if kid not in self.dead_keys and k.status != "error":
+                    k.status = "ok"
             await db.commit()
 
 
-async def _mark(key_id: int, kind: str, err: str, cool: timedelta | None):
+async def _mark(key_id: int, model: str, kind: str, err: str, cool: timedelta | None):
     async with SessionLocal() as db:
         k = await db.get(LLMKey, key_id)
         if not k:
             return
-        k.last_error = f"[{kind}] {err}"[:500]
-        if cool is None:
-            k.status, k.cooldown_until = "error", None
-        else:
-            k.status, k.cooldown_until = "cooldown", datetime.now(timezone.utc) + cool
+        now = datetime.now(timezone.utc)
+        k.last_error = f"[{kind}] {model}: {err}"[:500]
+        if kind in KEY_WIDE:
+            if cool is None:
+                k.status, k.cooldown_until = "error", None
+            else:
+                k.status, k.cooldown_until = "cooldown", now + cool
+        else:  # only this model rests; other models on the key keep working
+            cds = _load(k.model_cooldowns_json)
+            cds[model] = (now + (cool or timedelta(hours=24))).isoformat()
+            k.model_cooldowns_json = json.dumps(cds)
+            models = _models_of(k)
+            live = [m for m in models if not _resting(cds, m, now)]
+            if not live:
+                k.status = "cooldown"
+                k.cooldown_until = min(datetime.fromisoformat(cds[m]) for m in models if m in cds)
         await db.commit()
+
+
+def _load(js: str) -> dict:
+    try:
+        return json.loads(js) if js else {}
+    except ValueError:
+        return {}
+
+
+def _models_of(k: LLMKey) -> list[str]:
+    models = []
+    try:
+        models = json.loads(k.models_json) if k.models_json else []
+    except ValueError:
+        pass
+    primary = k.model or k.resolved_model
+    if primary:
+        models = [primary] + [m for m in models if m != primary]
+    if k.model:  # a user-pinned model means: only that model on this key
+        models = [k.model]
+    return models or [""]
+
+
+def _resting(cds: dict, model: str, now) -> bool:
+    t = cds.get(model)
+    return bool(t) and datetime.fromisoformat(t) > now
 
 
 def _aware(d):
@@ -160,21 +214,23 @@ async def build_pool(db, user_id: int, budget_remaining: int | None, log_fn=None
     for k in rows:
         if k.status == "error":
             continue
-        if k.cooldown_until and _aware(k.cooldown_until) > now:
-            resting.append(k)
-            continue
         key = decrypt(k.api_key_enc)
         if not key:
             continue
-        try:
-            eng = LLMEngine(key, k.provider or "", k.model or k.resolved_model,
-                            k.base_url if (k.provider_choice == "custom" or k.provider == "custom") else "")
-        except LLMError:
-            continue
-        slots.append(_Slot(k.id, k.label or f"{eng.provider} key", eng))
-    if not slots and resting:  # everything is resting: use the one that recovers first rather than fail
-        k = min(resting, key=lambda r: _aware(r.cooldown_until))
-        eng = LLMEngine(decrypt(k.api_key_enc), k.provider or "", k.model or k.resolved_model,
-                        k.base_url if k.provider_choice == "custom" else "")
-        slots.append(_Slot(k.id, k.label or f"{eng.provider} key", eng))
+        base = k.base_url if (k.provider_choice == "custom" or k.provider == "custom") else ""
+        label = k.label or f"{k.provider} key"
+        key_resting = bool(k.cooldown_until and _aware(k.cooldown_until) > now)
+        cds = _load(k.model_cooldowns_json)
+        for m in _models_of(k):
+            try:
+                eng = LLMEngine(key, k.provider or "", m, base)
+            except LLMError:
+                continue
+            if key_resting or _resting(cds, eng.model, now):
+                until = _aware(k.cooldown_until) if key_resting else datetime.fromisoformat(cds[eng.model])
+                resting.append((until, _Slot(k.id, label, eng)))
+            else:
+                slots.append(_Slot(k.id, label, eng))
+    if not slots and resting:  # everything is resting: try whatever recovers first rather than fail
+        slots = [sl for _, sl in sorted(resting, key=lambda x: x[0])[:2]]
     return LLMPool(slots, budget_remaining, log_fn)
