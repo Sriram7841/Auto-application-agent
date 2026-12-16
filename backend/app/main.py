@@ -1,5 +1,7 @@
 import logging
 import os
+
+import httpx
 from contextlib import asynccontextmanager
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -16,8 +18,17 @@ from .routers.api import router
 from .services.agent import scheduler_tick, weekly_profile_sync
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 s = get_settings()
 scheduler = AsyncIOScheduler(timezone="UTC")
+
+
+async def _ping(url: str):
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            await c.get(url)
+    except Exception:
+        pass
 
 
 @asynccontextmanager
@@ -29,6 +40,10 @@ async def lifespan(app: FastAPI):
                           max_instances=1, coalesce=True)
         scheduler.add_job(weekly_profile_sync, CronTrigger(day_of_week="sun", hour=0, minute=30, timezone="UTC"),
                           id="weekly_sync", replace_existing=True, misfire_grace_time=3600)
+        ka = os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL")
+        if ka:  # stop free hosts (Render free tier) from idling out once the app is awake
+            scheduler.add_job(_ping, IntervalTrigger(minutes=10), args=[ka.rstrip("/") + "/api/health"],
+                              id="keepalive", replace_existing=True, max_instances=1, coalesce=True)
         scheduler.start()
         logging.getLogger("autoapply").info("Scheduler started (per-user time zones)")
     yield

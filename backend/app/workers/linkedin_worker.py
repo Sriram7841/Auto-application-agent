@@ -26,11 +26,11 @@ async def verify_session(page: Page) -> bool:
 
 async def scrape_profile_text(page: Page, url: str) -> str:
     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    await page.wait_for_timeout(4000)
+    await page.wait_for_timeout(2500)
     _check_wall(page)
-    for _ in range(4):
-        await page.mouse.wheel(0, 2500)
-        await page.wait_for_timeout(1200)
+    for _ in range(3):
+        await page.mouse.wheel(0, 3000)
+        await page.wait_for_timeout(800)
     main = page.locator("main").first
     txt = await (main.inner_text() if await main.count() else page.inner_text("body"))
     return txt[:15000]

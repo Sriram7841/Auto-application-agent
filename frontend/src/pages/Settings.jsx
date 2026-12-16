@@ -3,6 +3,10 @@ import { api } from '../api'
 import { addMinutes, allTimeZones, browserTimeZone, tzLabel } from '../timezones'
 
 const ZONES = allTimeZones()
+const PROVIDERS = [['auto', 'Auto-detect from key (recommended)'], ['gemini', 'Google AI Studio (Gemini)'], ['openai', 'OpenAI'],
+  ['anthropic', 'Anthropic Claude'], ['groq', 'Groq'], ['openrouter', 'OpenRouter'], ['xai', 'xAI Grok'], ['deepseek', 'DeepSeek'],
+  ['mistral', 'Mistral'], ['together', 'Together AI'], ['cerebras', 'Cerebras'], ['fireworks', 'Fireworks AI'],
+  ['perplexity', 'Perplexity'], ['custom', 'Other (OpenAI-compatible Base URL)']]
 
 const Toggle = ({ checked, onChange, label, hint }) => (
   <label className="flex items-start gap-3 cursor-pointer">
@@ -23,19 +27,20 @@ export default function SettingsPage({ settings, onSaved }) {
   const save = async () => {
     setBusy(true); setMsg('')
     try {
-      const body = { base_url: f.base_url, model: f.model, daily_token_budget: Number(f.daily_token_budget),
+      const body = { provider_choice: f.provider_choice, base_url: f.base_url, model: f.model, daily_token_budget: Number(f.daily_token_budget),
         linkedin_url: f.linkedin_url, naukri_url: f.naukri_url, target_roles: f.target_roles, locations: f.locations,
         min_score: Number(f.min_score), max_per_platform: Number(f.max_per_platform), agent_enabled: f.agent_enabled,
         auto_submit: f.auto_submit, use_linkedin: f.use_linkedin, use_naukri: f.use_naukri, extra_facts: f.extra_facts,
         timezone: f.timezone, run_start: f.run_start, run_minutes: Number(f.run_minutes) }
       if (key) body.api_key = key
-      const r = await api('/settings', { method: 'PUT', body }); onSaved(r); setKey(''); setMsg('Saved ✓')
+      const r = await api('/settings', { method: 'PUT', body }); onSaved(r); setKey('')
+      setMsg(r.key_status ? '' : (r.has_api_key && r.provider_label ? `Saved ✓ — ${r.provider_label} · ${r.model || r.resolved_model}` : 'Saved ✓'))
     } catch (e) { setMsg(e.message) } finally { setBusy(false) }
   }
   const test = async () => {
     setBusy(true); setMsg('')
-    try { const r = await api('/settings/test-llm', { method: 'POST' }); setMsg(`Key works ✓ (${r.provider} · ${r.model})`) }
-    catch (e) { setMsg(e.message) } finally { setBusy(false) }
+    try { const r = await api('/settings/test-llm', { method: 'POST' }); setMsg(`Key works ✓ — ${r.provider_label} · ${r.model}`); onSaved(await api('/settings')) }
+    catch (e) { setMsg(e.message); api('/settings').then(onSaved).catch(() => {}) } finally { setBusy(false) }
   }
 
   return (
@@ -43,20 +48,27 @@ export default function SettingsPage({ settings, onSaved }) {
       <div className="card space-y-4">
         <h2 className="font-semibold">AI provider (bring your own key)</h2>
         <div>
+          <label className="label">Provider</label>
+          <select className="input" value={f.provider_choice || 'auto'} onChange={e => set('provider_choice', e.target.value)}>
+            {PROVIDERS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </div>
+        <div>
           <label className="label">API key</label>
-          <input className="input font-mono" type="password" value={key} onChange={e => setKey(e.target.value)}
-            placeholder={f.has_api_key ? `Saved ${f.api_key_hint} — paste a new key to replace` : 'AIza… / sk-ant-… / sk-… / gsk_… / sk-or-…'} />
-          <p className="hint">Detected automatically: Gemini (AI Studio), Claude, OpenAI, Groq, OpenRouter, xAI. Any other OpenAI-compatible key works with a Base URL.
-            {f.provider_label && <> Current: <b>{f.provider_label}</b>.</>}</p>
+          <input className="input font-mono" type="password" autoComplete="off" value={key} onChange={e => setKey(e.target.value)}
+            placeholder={f.has_api_key ? `Saved ${f.api_key_hint} — paste a new key to replace` : 'Paste any key: AIza… · sk-… · sk-ant-… · gsk_… · sk-or-…'} />
+          <p className="hint">Works with Google AI Studio, OpenAI, Claude, Groq, OpenRouter, xAI, DeepSeek, Mistral, Together, Cerebras, Fireworks, Perplexity, or any OpenAI-compatible service. The provider and a working model are picked automatically.</p>
+          {f.has_api_key && !f.key_status && f.provider_label && <p className="text-sm text-emerald-700 mt-1">✓ {f.provider_label} · {f.model || f.resolved_model || 'auto model'}</p>}
+          {f.key_status && <p className="text-sm text-red-600 mt-1">⚠ {f.key_status}</p>}
         </div>
         <div className="grid grid-cols-2 gap-3">
           <div><label className="label">Model (optional)</label>
-            <input className="input" value={f.model} onChange={e => set('model', e.target.value)} placeholder={f.default_model || 'default'} /></div>
+            <input className="input" value={f.model} onChange={e => set('model', e.target.value)} placeholder={f.resolved_model ? `auto: ${f.resolved_model}` : 'auto-select'} /></div>
           <div><label className="label">Daily token budget</label>
             <input className="input" type="number" value={f.daily_token_budget} onChange={e => set('daily_token_budget', e.target.value)} /></div>
         </div>
-        <div><label className="label">Base URL (only for custom OpenAI-compatible endpoints)</label>
-          <input className="input" value={f.base_url} onChange={e => set('base_url', e.target.value)} placeholder="https://api.deepseek.com/v1" /></div>
+        {(f.provider_choice === 'custom' || f.base_url) && <div><label className="label">Base URL (OpenAI-compatible, usually ends in /v1)</label>
+          <input className="input" value={f.base_url} onChange={e => set('base_url', e.target.value)} placeholder="https://your-provider.com/v1" /></div>}
         <div className="flex gap-2"><button className="btn-primary" disabled={busy} onClick={save}>Save</button>
           <button className="btn-ghost" disabled={busy || !f.has_api_key} onClick={test}>Test key</button></div>
       </div>

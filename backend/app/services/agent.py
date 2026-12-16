@@ -18,7 +18,7 @@ from ..security import decrypt, decrypt_json
 from ..workers import linkedin_worker, naukri_worker
 from ..workers.base import CheckpointError, new_context
 from ..workers.common import RunContext
-from .llm_engine import PROFILE_SYSTEM, BudgetExceeded, LLMEngine
+from .llm_engine import MERGE_SYSTEM, PROFILE_SYSTEM, BudgetExceeded, LLMEngine
 
 log = logging.getLogger("autoapply")
 RUNNING: set[int] = set()
@@ -92,53 +92,103 @@ async def make_llm(db, cfg: UserConfig) -> LLMEngine:
     remaining = max(0, cfg.daily_token_budget - await tokens_used_today(db, cfg.user_id))
     if remaining <= 0:
         raise BudgetExceeded("Daily token budget already used")
-    return LLMEngine(key, cfg.provider, cfg.model, cfg.base_url, budget_remaining=remaining)
+    return LLMEngine(key, cfg.provider, cfg.model or cfg.resolved_model, cfg.base_url, budget_remaining=remaining)
 
 
 def _launch_args():
     return {"headless": get_settings().headless, "args": ["--no-sandbox", "--disable-dev-shm-usage"]}
 
 
+SYNC_STATUS: dict[int, dict] = {}
+
+
+def _set_sync(user_id: int, **kw):
+    st = SYNC_STATUS.setdefault(user_id, {})
+    st.update(kw, updated_at=datetime.now(timezone.utc).isoformat())
+
+
+def sync_running(user_id: int) -> bool:
+    return SYNC_STATUS.get(user_id, {}).get("state") == "running"
+
+
 async def sync_profile(user_id: int) -> dict:
-    """Build CandidateProfile JSON from resume + LinkedIn + Naukri profile text."""
+    """Two fast phases so the user sees a profile quickly:
+    1) resume only -> profile saved in ~10-30 s;  2) LinkedIn/Naukri pages (headless browser) -> merged in."""
+    _set_sync(user_id, state="running", step="Reading your resume with AI", notes=[], error=None)
+    llm = None
+    try:
+        async with SessionLocal() as db:
+            cfg = await db.get(UserConfig, user_id)
+            if not cfg:
+                raise ValueError("Save your settings first")
+            llm = await make_llm(db, cfg)
+            resume_text = (cfg.resume_text or "")[:12000]
+            sessions = []
+            for plat, url, enc in (("linkedin", cfg.linkedin_url, cfg.linkedin_cookies_enc),
+                                   ("naukri", cfg.naukri_url, cfg.naukri_cookies_enc)):
+                cookies = decrypt_json(enc, [])
+                if cookies and (plat != "linkedin" or url):
+                    sessions.append((plat, url, cookies))
+            existing = cfg.candidate_profile
+        if not resume_text and not sessions and not existing:
+            raise ValueError("Upload a resume or connect LinkedIn/Naukri first")
+
+        profile = json.loads(existing) if existing else None
+        if resume_text:
+            profile = await llm.complete_json(PROFILE_SYSTEM, "RESUME:\n" + resume_text, max_tokens=3000)
+            await _save_profile(user_id, profile)
+            _set_sync(user_id, step="Resume done. Profile saved", has_profile=True)
+
+        notes = []
+        if sessions:
+            pages = []
+            _set_sync(user_id, step="Opening LinkedIn/Naukri profile pages")
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(**_launch_args())
+                try:
+                    for plat, url, cookies in sessions:
+                        _set_sync(user_id, step=f"Reading your {plat.title()} profile")
+                        ctx = await new_context(browser, cookies)
+                        page = await ctx.new_page()
+                        try:
+                            txt = await asyncio.wait_for(PLATFORMS[plat].scrape_profile_text(page, url), timeout=75)
+                            pages.append(f"{plat.upper()} PROFILE PAGE TEXT:\n{txt[:8000]}")
+                            await _set_session(user_id, plat, "ok")
+                        except Exception as e:
+                            msg = "timed out" if isinstance(e, asyncio.TimeoutError) else str(e)[:150]
+                            notes.append(f"{plat}: {msg}")
+                            await _set_session(user_id, plat, "expired" if isinstance(e, CheckpointError) else "error")
+                        finally:
+                            await ctx.close()
+                finally:
+                    await browser.close()
+            if pages:
+                _set_sync(user_id, step="Merging profile pages with AI")
+                if profile:
+                    profile = await llm.complete_json(
+                        MERGE_SYSTEM, "CURRENT PROFILE JSON:\n" + json.dumps(profile, ensure_ascii=False)
+                        + "\n\n" + "\n\n".join(pages), max_tokens=3000)
+                else:
+                    profile = await llm.complete_json(PROFILE_SYSTEM, "\n\n".join(pages), max_tokens=3000)
+                await _save_profile(user_id, profile)
+        if profile is None:
+            raise ValueError("Could not read any profile source: " + "; ".join(notes))
+        _set_sync(user_id, state="done", step="Profile ready", notes=notes, has_profile=True)
+        return {"profile": profile, "notes": notes, "tokens": llm.tokens_used}
+    except Exception as e:
+        _set_sync(user_id, state="error", error=str(e)[:400])
+        raise
+    finally:
+        if llm:
+            await add_tokens(user_id, llm.tokens_used)
+
+
+async def _save_profile(user_id: int, profile: dict):
     async with SessionLocal() as db:
         cfg = await db.get(UserConfig, user_id)
-        if not cfg:
-            raise ValueError("Save your settings first")
-        llm = await make_llm(db, cfg)
-        sources = []
-        if cfg.resume_text:
-            sources.append("RESUME:\n" + cfg.resume_text[:15000])
-        notes = []
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(**_launch_args())
-            try:
-                for plat, url, enc in (("linkedin", cfg.linkedin_url, cfg.linkedin_cookies_enc),
-                                       ("naukri", cfg.naukri_url, cfg.naukri_cookies_enc)):
-                    cookies = decrypt_json(enc, [])
-                    if not cookies or (plat == "linkedin" and not url):
-                        continue
-                    ctx = await new_context(browser, cookies)
-                    page = await ctx.new_page()
-                    try:
-                        txt = await PLATFORMS[plat].scrape_profile_text(page, url)
-                        sources.append(f"{plat.upper()} PROFILE PAGE TEXT:\n{txt}")
-                        setattr(cfg, f"{plat}_session_status", "ok")
-                    except Exception as e:
-                        notes.append(f"{plat}: {str(e)[:150]}")
-                        setattr(cfg, f"{plat}_session_status", "expired" if isinstance(e, CheckpointError) else "error")
-                    finally:
-                        await ctx.close()
-            finally:
-                await browser.close()
-        if not sources:
-            raise ValueError("Upload a resume or connect LinkedIn/Naukri first")
-        profile = await llm.complete_json(PROFILE_SYSTEM, "\n\n".join(sources), max_tokens=4000)
         cfg.candidate_profile = json.dumps(profile, indent=2, ensure_ascii=False)
         cfg.profile_synced_at = datetime.now(timezone.utc)
         await db.commit()
-        await add_tokens(user_id, llm.tokens_used)
-        return {"profile": profile, "notes": notes, "tokens": llm.tokens_used}
 
 
 async def run_for_user(user_id: int, deadline: datetime, trigger: str = "scheduled"):

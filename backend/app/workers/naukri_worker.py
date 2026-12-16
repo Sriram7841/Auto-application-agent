@@ -26,7 +26,7 @@ async def verify_session(page: Page) -> bool:
 
 async def scrape_profile_text(page: Page, url: str) -> str:
     await page.goto(url or "https://www.naukri.com/mnjuser/profile", wait_until="domcontentloaded", timeout=45000)
-    await page.wait_for_timeout(5000)
+    await page.wait_for_timeout(3000)
     _check_wall(page)
     return (await page.inner_text("body"))[:15000]
 

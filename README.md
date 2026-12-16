@@ -3,9 +3,9 @@
 An open-source AI agent that applies to jobs for you on **LinkedIn (Easy Apply)** and **Naukri** every day in a **time window each user chooses, in their own time zone** (for example 07:00–08:00 in Asia/Kolkata, America/New_York or Europe/London). Users sign in with Google and bring their own LLM API key. The agent works from their resume and profiles.
 
 - **Sign in with Google**: multi-user, with each user's data kept separate
-- **Any LLM key**: Google Gemini (AI Studio), Anthropic Claude, OpenAI, Groq, OpenRouter and xAI are detected automatically from the key. Any other OpenAI-compatible endpoint works through a Base URL.
+- **Any LLM key**: Google AI Studio (Gemini), OpenAI, Anthropic Claude, Groq, OpenRouter, xAI, DeepSeek, Mistral, Together, Cerebras, Fireworks and Perplexity, plus any OpenAI-compatible endpoint (Base URL). The provider is detected from the key prefix, or by probing for prefix-less keys. A working model is picked from the provider's live model list, and errors are shown in plain language (bad key, no quota, no billing).
 - **Encrypted at rest**: API keys and session cookies are stored with Fernet encryption
-- **Profile ingestion**: the resume PDF and the LinkedIn and Naukri profile pages become a structured `CandidateProfile`, which the user can edit. It re-syncs every Sunday.
+- **Fast background profile sync**: uploading a resume starts the sync automatically. Phase 1 builds the profile from the resume alone in seconds. Phase 2 opens the LinkedIn and Naukri pages and merges them in. Progress is shown live, and the user can leave the page. It re-syncs every Sunday.
 - **Per-user schedule**: each user picks a time zone (any IANA zone), a start time and a run length of 15 minutes to 4 hours. New users default to their browser's time zone. The server checks every minute who is due, and daylight-saving changes are handled automatically.
 - **Daily pipeline**: discover jobs → skip duplicates → AI match score → apply → answer screening questions → log the result
 - **Truthful answers only**: the agent never invents experience, salary or legal status. If it can't answer a question truthfully, the job is marked *Needs attention* and isn't submitted.
@@ -76,6 +76,9 @@ cd ../frontend && npm install && npm run dev   # UI on :5173 (proxies /api)
 4. **Dashboard → Run now** starts a test run of up to 60 minutes. After that, the agent runs automatically every day in your window.
 
 > Tip: start with **Auto-submit off** (dry run). Check the scores and answers in *Applications*, then switch it on.
+
+## Runs without you
+Everything runs on the server. The browser tab, your phone or your computer can be closed or switched off. On Render's free plan, the app pings itself every 10 minutes (using `RENDER_EXTERNAL_URL`) to stay awake, and the GitHub Actions workflow is a backup wake-up. For guaranteed uptime, use a paid instance or an external monitor such as UptimeRobot or cron-job.org hitting `/api/cron/tick`.
 
 ## Important limitations (please read)
 - **Platform terms**: LinkedIn's User Agreement forbids bots and automated activity, and Naukri restricts automation too. Using this tool can get an account **restricted or banned**. You use it at your own risk and are responsible for your own account.

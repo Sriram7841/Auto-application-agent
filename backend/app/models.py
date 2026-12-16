@@ -27,7 +27,10 @@ class UserConfig(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
 
     # LLM (bring your own key)
-    provider: Mapped[str] = mapped_column(String(32), default="")
+    provider: Mapped[str] = mapped_column(String(32), default="")  # resolved provider
+    provider_choice: Mapped[str] = mapped_column(String(32), default="auto")  # what the user picked
+    resolved_model: Mapped[str] = mapped_column(String(128), default="")
+    key_status: Mapped[str] = mapped_column(Text, default="")  # "" ok, else last error message
     api_key_enc: Mapped[str] = mapped_column(Text, default="")
     base_url: Mapped[str] = mapped_column(Text, default="")
     model: Mapped[str] = mapped_column(String(128), default="")

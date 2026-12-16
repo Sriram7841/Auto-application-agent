@@ -28,7 +28,7 @@ from ..db import get_db
 from ..models import Application, RunLog, User, UserConfig
 from ..security import create_token, current_user, decrypt, encrypt, encrypt_json
 from ..services import agent
-from ..services.llm_engine import PROVIDERS, LLMEngine, detect_provider
+from ..services.llm_engine import PROVIDERS, LLMEngine, LLMError, resolve_key
 from ..workers.base import parse_cookies
 
 router = APIRouter(prefix="/api")
@@ -67,9 +67,10 @@ async def cron_tick():
 async def public_config():
     s = get_settings()
     return {"google_client_id": s.google_client_id,
+            "provider_options": {"auto": "Auto-detect from key", **{k: v["label"] for k, v in PROVIDERS.items()}},
             "default_timezone": s.default_timezone, "default_run_start": s.default_run_start,
             "default_run_minutes": s.default_run_minutes,
-            "providers": {k: v["label"] for k, v in PROVIDERS.items()}}
+            }
 
 
 class GoogleLogin(BaseModel):
@@ -109,9 +110,11 @@ def _settings_out(cfg: UserConfig, used: int) -> dict:
     key = decrypt(cfg.api_key_enc)
     return {
         "provider": cfg.provider, "provider_label": PROVIDERS.get(cfg.provider, {}).get("label", ""),
+        "provider_choice": cfg.provider_choice or "auto", "resolved_model": cfg.resolved_model,
+        "key_status": cfg.key_status,
         "has_api_key": bool(key), "api_key_hint": ("…" + key[-4:]) if key else "",
         "base_url": cfg.base_url, "model": cfg.model,
-        "default_model": PROVIDERS.get(cfg.provider, {}).get("model", ""),
+        "default_model": cfg.resolved_model or PROVIDERS.get(cfg.provider, {}).get("fallback", ""),
         "daily_token_budget": cfg.daily_token_budget, "tokens_used_today": used,
         "linkedin_url": cfg.linkedin_url, "naukri_url": cfg.naukri_url,
         "target_roles": cfg.target_roles, "locations": cfg.locations,
@@ -138,6 +141,7 @@ async def get_settings_ep(user: User = Depends(current_user), db: AsyncSession =
 
 class SettingsIn(BaseModel):
     api_key: str | None = None  # only sent when changed
+    provider_choice: str | None = None
     base_url: str | None = None
     model: str | None = None
     daily_token_budget: int | None = None
@@ -179,12 +183,32 @@ async def put_settings(body: SettingsIn, user: User = Depends(current_user), db:
         setattr(cfg, k, v)
     cfg.min_score = max(0, min(100, cfg.min_score))
     cfg.max_per_platform = max(0, min(100, cfg.max_per_platform))
+    if cfg.provider_choice not in ("auto", *PROVIDERS.keys()):
+        cfg.provider_choice = "auto"
+    llm_changed = bool(key) or any(k in data for k in ("provider_choice", "base_url", "model"))
     if key:
         cfg.api_key_enc = encrypt(key.strip())
-    if key or body.base_url is not None:
-        cfg.provider = detect_provider(decrypt(cfg.api_key_enc), cfg.base_url)
+    if llm_changed and cfg.api_key_enc:
+        await _resolve_llm(cfg)
     await db.commit()
     return _settings_out(cfg, await agent.tokens_used_today(db, user.id))
+
+
+async def _resolve_llm(cfg: UserConfig) -> bool:
+    """Detect provider + pick a working model for the saved key. Stores a friendly error in key_status."""
+    choice = cfg.provider_choice or "auto"
+    try:
+        r = await resolve_key(decrypt(cfg.api_key_enc), "" if choice == "auto" else choice, cfg.model, cfg.base_url)
+        cfg.provider, cfg.resolved_model, cfg.key_status = r["provider"], r["model"], ""
+        if r["base_url"]:
+            cfg.base_url = r["base_url"]
+        return True
+    except LLMError as e:
+        cfg.key_status = str(e)
+        return False
+    except Exception as e:  # network trouble etc.
+        cfg.key_status = f"Could not reach the provider: {e}"[:300]
+        return False
 
 
 @router.post("/settings/test-llm")
@@ -193,12 +217,21 @@ async def test_llm(user: User = Depends(current_user), db: AsyncSession = Depend
     key = decrypt(cfg.api_key_enc)
     if not key:
         raise HTTPException(400, "No API key saved")
+    ok = await _resolve_llm(cfg)
+    await db.commit()
+    if not ok:
+        raise HTTPException(400, cfg.key_status)
     try:
-        llm = LLMEngine(key, cfg.provider, cfg.model, cfg.base_url)
+        llm = LLMEngine(key, cfg.provider, cfg.model or cfg.resolved_model, cfg.base_url)
         out = await llm.complete_json("You are a health check.", 'Return {"ok": true}', max_tokens=50)
         await agent.add_tokens(user.id, llm.tokens_used)
-        return {"ok": True, "provider": llm.provider, "model": llm.model, "response": out}
+        cfg.key_status = ""
+        await db.commit()
+        return {"ok": True, "provider": llm.provider, "provider_label": PROVIDERS[llm.provider]["label"],
+                "model": llm.model, "response": out}
     except Exception as e:
+        cfg.key_status = str(e)[:400]
+        await db.commit()
         raise HTTPException(400, str(e))
 
 
@@ -244,15 +277,36 @@ async def upload_resume(file: UploadFile = File(...), user: User = Depends(curre
     cfg = await _cfg(db, user)
     cfg.resume_bytes, cfg.resume_filename, cfg.resume_text = data, file.filename or "resume.pdf", text
     await db.commit()
-    return {"ok": True, "chars": len(text)}
+    auto = bool(cfg.api_key_enc) and not cfg.key_status and not agent.sync_running(user.id)
+    if auto:  # build the profile straight away in the background
+        agent._set_sync(user.id, state="running", step="Starting", error=None, notes=[])
+        _spawn(_sync_bg(user.id))
+    if len(text.strip()) < 200:
+        return {"ok": True, "chars": len(text), "sync_started": auto,
+                "warning": "Very little text could be read from this PDF (scanned image?). Use a text-based PDF for best results."}
+    return {"ok": True, "chars": len(text), "sync_started": auto}
+
+
+async def _sync_bg(user_id: int):
+    try:
+        await agent.sync_profile(user_id)
+    except Exception:
+        pass  # error is kept in SYNC_STATUS for the UI
 
 
 @router.post("/profile/sync")
 async def profile_sync(user: User = Depends(current_user)):
-    try:
-        return await agent.sync_profile(user.id)
-    except Exception as e:
-        raise HTTPException(400, str(e))
+    """Starts the sync in the background and returns immediately; poll /profile/sync-status."""
+    if agent.sync_running(user.id):
+        return {"started": False, "status": agent.SYNC_STATUS.get(user.id)}
+    agent._set_sync(user.id, state="running", step="Starting", error=None, notes=[])
+    _spawn(_sync_bg(user.id))
+    return {"started": True, "status": agent.SYNC_STATUS.get(user.id)}
+
+
+@router.get("/profile/sync-status")
+async def profile_sync_status(user: User = Depends(current_user)):
+    return agent.SYNC_STATUS.get(user.id, {"state": "idle"})
 
 
 @router.get("/profile")

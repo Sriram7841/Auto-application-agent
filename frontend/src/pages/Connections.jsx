@@ -31,21 +31,42 @@ export default function Connections({ settings: s, reload }) {
   const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(false)
 
+  const [sync, setSync] = useState(null)
   const loadProfile = () => api('/profile').then(r => setProfile(r.profile ? JSON.stringify(r.profile, null, 2) : '')).catch(() => {})
-  useEffect(() => { loadProfile() }, [])
+  useEffect(() => { loadProfile(); api('/profile/sync-status').then(setSync).catch(() => {}) }, [])
+
+  // Poll while a background sync runs; refresh the profile as soon as each phase saves it
+  useEffect(() => {
+    if (sync?.state !== 'running') return
+    const t = setInterval(async () => {
+      try {
+        const st = await api('/profile/sync-status'); setSync(st)
+        if (st.has_profile) loadProfile()
+        if (st.state !== 'running') { reload(); setBusy(false)
+          setMsg(st.state === 'done' ? 'Profile synced ✓' + (st.notes?.length ? ' — ' + st.notes.join('; ') : '') : (st.error || 'Sync failed')) }
+      } catch {}
+    }, 2500)
+    return () => clearInterval(t)
+  }, [sync?.state])
 
   const upload = async e => {
     const file = e.target.files[0]; if (!file) return
     const form = new FormData(); form.append('file', file)
     setMsg('')
-    try { const r = await api('/resume', { method: 'POST', form }); setMsg(`Resume uploaded (${r.chars} characters read) ✓`); reload() }
+    try {
+      const r = await api('/resume', { method: 'POST', form })
+      setMsg(r.warning || (r.sync_started ? `Resume uploaded ✓ — building your profile now…` : `Resume uploaded (${r.chars} characters read) ✓`))
+      if (r.sync_started) { setBusy(true); setSync({ state: 'running', step: 'Reading your resume with AI' }) }
+      reload()
+    }
     catch (err) { setMsg(err.message) }
   }
-  const sync = async () => {
-    setBusy(true); setMsg('Reading your resume and profiles… this can take a minute.')
-    try { const r = await api('/profile/sync', { method: 'POST' }); setProfile(JSON.stringify(r.profile, null, 2)); setMsg('Profile synced ✓' + (r.notes?.length ? ' — ' + r.notes.join('; ') : '')); reload() }
-    catch (e) { setMsg(e.message) } finally { setBusy(false) }
+  const startSync = async () => {
+    setBusy(true); setMsg('')
+    try { const r = await api('/profile/sync', { method: 'POST' }); setSync(r.status || { state: 'running' }) }
+    catch (e) { setMsg(e.message); setBusy(false) }
   }
+  const running = sync?.state === 'running'
   const saveProfile = async () => {
     try { await api('/profile', { method: 'PUT', body: { profile: JSON.parse(profile) } }); setMsg('Profile saved ✓') }
     catch (e) { setMsg(e.message.includes('JSON') ? 'Profile is not valid JSON' : e.message) }
@@ -69,10 +90,13 @@ export default function Connections({ settings: s, reload }) {
             <p className="text-sm text-slate-600">Resume: {s.resume_filename || 'none'} · Last sync: {s.profile_synced_at ? new Date(s.profile_synced_at).toLocaleString('en-IN') : 'never'} (auto-resyncs weekly)</p></div>
           <div className="flex gap-2">
             <label className="btn-ghost cursor-pointer">Upload PDF<input type="file" accept="application/pdf" className="hidden" onChange={upload} /></label>
-            <button className="btn-primary" disabled={busy || !s.has_api_key} onClick={sync}>{busy ? 'Syncing…' : 'Sync profile with AI'}</button>
+            <button className="btn-primary" disabled={running || !s.has_api_key} onClick={startSync}>{running ? 'Syncing…' : 'Sync profile with AI'}</button>
           </div>
         </div>
         {!s.has_api_key && <p className="text-sm text-amber-700">Add your API key first (AI & Preferences tab).</p>}
+        {running && <div className="flex items-center gap-3 rounded-lg bg-indigo-50 border border-indigo-200 px-3 py-2 text-sm text-indigo-800">
+          <span className="h-4 w-4 rounded-full border-2 border-indigo-600 border-t-transparent animate-spin" />
+          <span>{sync.step || 'Working…'} <span className="text-indigo-500">— runs in the background, you can leave this page.</span></span></div>}
         <textarea className="input h-96 font-mono text-xs" value={profile} onChange={e => setProfile(e.target.value)} placeholder="Your structured profile appears here after syncing. You can edit it." />
         <button className="btn-ghost" disabled={!profile} onClick={saveProfile}>Save edits</button>
         {msg && <p className="text-sm text-slate-700">{msg}</p>}
