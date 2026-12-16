@@ -16,7 +16,7 @@ from ..db import SessionLocal
 from ..models import Application, DailyUsage, LLMKey, RunLog, User, UserConfig
 from ..security import decrypt, decrypt_json
 from ..workers import linkedin_worker, naukri_worker
-from ..workers.base import CheckpointError, new_context
+from ..workers.base import CheckpointError, LazyPage, launch_args, new_context
 from ..workers.common import RunContext
 from .llm_engine import MERGE_SYSTEM, PROFILE_SYSTEM, BudgetExceeded
 from .llm_pool import LLMPool, build_pool
@@ -112,7 +112,7 @@ async def make_llm(db, cfg: UserConfig, log_fn=None) -> LLMPool:
 
 
 def _launch_args():
-    return {"headless": get_settings().headless, "args": ["--no-sandbox", "--disable-dev-shm-usage"]}
+    return launch_args()
 
 
 SYNC_STATUS: dict[int, dict] = {}
@@ -227,6 +227,23 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
         lines.append(f"[{stamp}] {msg}")
         log.info("user %s: %s", user_id, msg)
 
+    async def _flush_loop():  # save the log every few seconds so it is visible live and survives crashes
+        saved = -1
+        while True:
+            await asyncio.sleep(4)
+            if len(lines) != saved:
+                saved = len(lines)
+                try:
+                    async with SessionLocal() as db2:
+                        r = await db2.get(RunLog, run_id)
+                        r.log = "\n".join(lines)[-20000:]
+                        await db2.commit()
+                except Exception:
+                    pass
+
+    flusher = asyncio.create_task(_flush_loop())
+    logline("Run started" + (" (manual test)" if trigger == "manual" else ""))
+
     status, applied, tokens = "done", 0, 0
     llm = None
     try:
@@ -260,40 +277,44 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
         async def seen(platform, job_id):
             async with SessionLocal() as s:
                 r = await s.execute(select(Application.id).where(
-                    Application.user_id == user_id, Application.platform == platform, Application.job_id == job_id))
+                    Application.user_id == user_id, Application.platform == platform, Application.job_id == job_id,
+                    Application.status != "failed"))  # failed attempts are retried on later runs
                 return r.first() is not None
 
         async def record(platform, job_id, title, company, url, score, reasoning, st, detail):
             async with SessionLocal() as s:
-                s.add(Application(user_id=user_id, platform=platform, job_id=job_id, title=title[:500],
-                                  company=company[:300], url=url, match_score=score, reasoning=reasoning,
-                                  status=st, detail=detail))
+                old = (await s.execute(select(Application).where(
+                    Application.user_id == user_id, Application.platform == platform,
+                    Application.job_id == job_id))).scalar_one_or_none()
+                if old:  # retry of an earlier failed attempt: update it
+                    old.title, old.company, old.url = title[:500] or old.title, company[:300] or old.company, url
+                    old.match_score, old.reasoning, old.status, old.detail = score, reasoning, st, detail
+                    old.created_at = datetime.now(timezone.utc)
+                else:
+                    s.add(Application(user_id=user_id, platform=platform, job_id=job_id, title=title[:500],
+                                      company=company[:300], url=url, match_score=score, reasoning=reasoning,
+                                      status=st, detail=detail))
                 try:
                     await s.commit()
                 except IntegrityError:
                     await s.rollback()
 
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(**_launch_args())
-            try:
-                for plat, cookies in plats:
-                    if datetime.now(IST) >= deadline:
-                        break
-                    rc = RunContext(seen=seen, record=record, **base)
-                    bctx = await new_context(browser, cookies)
-                    page = await bctx.new_page()
-                    try:
-                        await PLATFORMS[plat].run(page, rc)
-                        await _set_session(user_id, plat, "ok")
-                    except CheckpointError as e:
-                        logline(f"STOPPED {plat}: {e}")
-                        await _set_session(user_id, plat, "expired")
-                        status = "needs_attention"
-                    finally:
-                        applied += rc.applied
-                        await bctx.close()
-            finally:
-                await browser.close()
+            for plat, cookies in plats:
+                if datetime.now(IST) >= deadline:
+                    break
+                rc = RunContext(seen=seen, record=record, **base)
+                pages = LazyPage(pw, cookies)  # Chromium starts only when needed
+                try:
+                    await PLATFORMS[plat].run(pages, rc)
+                    await _set_session(user_id, plat, "ok")
+                except CheckpointError as e:
+                    logline(f"STOPPED {plat}: {e}")
+                    await _set_session(user_id, plat, "expired")
+                    status = "needs_attention"
+                finally:
+                    applied += rc.applied
+                    await pages.close()
         if datetime.now(IST) >= deadline:
             logline("Deadline reached - run stopped")
     except BudgetExceeded as e:
@@ -310,6 +331,7 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
         await add_tokens(user_id, tokens)
         if llm:
             await llm.flush()
+        logline(f"Finished: {status}, {applied} applied, {tokens:,} AI tokens")
         async with SessionLocal() as db:
             run = await db.get(RunLog, run_id)
             run.finished_at = datetime.now(timezone.utc)
@@ -320,6 +342,7 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
             await db.commit()
         if resume_file and os.path.exists(resume_file):
             os.remove(resume_file)
+        flusher.cancel()
         RUNNING.discard(user_id)
 
 
@@ -387,3 +410,13 @@ async def weekly_profile_sync():
 
 def manual_deadline(cfg: UserConfig | None = None) -> datetime:
     return datetime.now(tz_of(cfg)) + timedelta(minutes=get_settings().run_now_minutes)
+
+
+async def mark_interrupted_runs():
+    """At startup: runs left 'running' were cut off by a restart (usually out of memory)."""
+    from sqlalchemy import update
+    async with SessionLocal() as db:
+        await db.execute(update(RunLog).where(RunLog.status == "running").values(
+            status="interrupted", finished_at=datetime.now(timezone.utc),
+            log=RunLog.log + "\n[server restarted - run interrupted, possibly out of memory]"))
+        await db.commit()

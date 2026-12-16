@@ -115,8 +115,9 @@ async def _apply(page: Page, ctx: RunContext, title: str) -> tuple[str, str]:
     return await _chatbot(page, ctx, title)
 
 
-async def run(page: Page, ctx: RunContext):
+async def run(pages, ctx: RunContext):
     ctx.log("Naukri: searching fresh jobs")
+    page = await pages.get()
     if not await verify_session(page):
         raise CheckpointError("Naukri session is not logged in - refresh your Naukri cookies in Settings")
     queue: list[tuple[str, str]] = []

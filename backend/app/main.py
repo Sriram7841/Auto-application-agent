@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import get_settings
 from .db import init_db
 from .routers.api import router
-from .services.agent import scheduler_tick, weekly_profile_sync
+from .services.agent import mark_interrupted_runs, scheduler_tick, weekly_profile_sync
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -34,6 +34,7 @@ async def _ping(url: str):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await mark_interrupted_runs()
     if s.enable_scheduler:
         # Every minute: start any user whose own local run window has opened (per-user time zones)
         scheduler.add_job(scheduler_tick, IntervalTrigger(minutes=1), id="tick", replace_existing=True,

@@ -7,10 +7,13 @@ const COLORS = { applied: 'bg-emerald-100 text-emerald-800', matched: 'bg-indigo
 export default function Applications() {
   const [rows, setRows] = useState([])
   const [filter, setFilter] = useState('all')
-  useEffect(() => { api('/applications?limit=500').then(setRows).catch(() => {}) }, [])
+  const load = () => api('/applications?limit=500').then(setRows).catch(() => {})
+  useEffect(() => { load(); const t = setInterval(load, 15000); return () => clearInterval(t) }, [])
   const shown = rows.filter(r => filter === 'all' || r.status === filter)
   return (
     <div className="card">
+      <div className="flex items-center justify-between mb-3"><h2 className="font-semibold">Jobs the agent checked</h2>
+        <button className="btn-ghost !py-1" onClick={load}>Refresh</button></div>
       <div className="flex flex-wrap gap-2 mb-4">
         {['all', 'applied', 'needs_attention', 'matched', 'low_score', 'skipped', 'failed'].map(k => (
           <button key={k} onClick={() => setFilter(k)} className={`text-xs px-3 py-1 rounded-full border ${filter === k ? 'bg-indigo-600 text-white border-indigo-600' : 'border-slate-300 text-slate-600'}`}>

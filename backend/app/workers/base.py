@@ -51,11 +51,58 @@ def parse_cookies(platform: str, raw: str) -> list[dict]:
     return out
 
 
+LAUNCH_ARGS = [
+    "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-zygote", "--disable-extensions",
+    "--disable-background-networking", "--disable-software-rasterizer", "--mute-audio", "--no-first-run",
+    "--renderer-process-limit=1", "--disable-site-isolation-trials",
+    "--disable-features=site-per-process,IsolateOrigins,Translate,BackForwardCache,MediaRouter,OptimizationHints",
+    "--js-flags=--max-old-space-size=256",
+]
+BLOCK_TYPES = {"image", "media", "font"}  # saves a lot of memory on 512 MB hosts
+
+
+def launch_args() -> dict:
+    return {"headless": get_settings().headless, "args": LAUNCH_ARGS}
+
+
 async def new_context(browser, cookies: list[dict]) -> BrowserContext:
     ctx = await browser.new_context(locale="en-IN", timezone_id="Asia/Kolkata",
-                                    viewport={"width": 1366, "height": 900})
+                                    viewport={"width": 1280, "height": 800})
     await ctx.add_cookies(cookies)
+
+    async def _block(route):
+        if route.request.resource_type in BLOCK_TYPES:
+            await route.abort()
+        else:
+            await route.continue_()
+
+    await ctx.route("**/*", _block)
     return ctx
+
+
+class LazyPage:
+    """Starts Chromium only when a page is really needed, and can shut it down again to free memory."""
+
+    def __init__(self, pw, cookies: list[dict]):
+        self.pw, self.cookies = pw, cookies
+        self.browser = self.ctx = self._page = None
+
+    async def get(self) -> Page:
+        if self._page is None or self._page.is_closed():
+            if self.browser is None:
+                self.browser = await self.pw.chromium.launch(**launch_args())
+            self.ctx = await new_context(self.browser, self.cookies)
+            self._page = await self.ctx.new_page()
+        return self._page
+
+    async def close(self):
+        for obj in (self.ctx, self.browser):
+            try:
+                if obj:
+                    await obj.close()
+            except Exception:
+                pass
+        self.browser = self.ctx = self._page = None
 
 
 async def pace(lo: float | None = None, hi: float | None = None):

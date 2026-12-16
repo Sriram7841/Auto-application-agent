@@ -15,15 +15,23 @@ export default function Overview({ settings: s, go }) {
   const [msg, setMsg] = useState('')
   const [open, setOpen] = useState(null)
 
-  const load = () => {
-    api('/agent/status').then(setStatus).catch(() => {})
-    api('/runs').then(setRuns).catch(() => {})
+  const [updated, setUpdated] = useState(null)
+  const [offline, setOffline] = useState(false)
+  const load = async () => {
+    try {
+      const [st, rs] = await Promise.all([api('/agent/status'), api('/runs')])
+      setStatus(st); setRuns(rs); setUpdated(new Date()); setOffline(false)
+      const live = rs.find(r => r.status === 'running')
+      if (live) setOpen(o => o ?? live.id)  // open the live log automatically
+    } catch { setOffline(true) }
   }
-  useEffect(() => { load(); const t = setInterval(load, 10000); return () => clearInterval(t) }, [])
+  const running = !!status?.running || runs.some(r => r.status === 'running')
+  useEffect(() => { load() }, [])
+  useEffect(() => { const t = setInterval(load, running ? 4000 : 15000); return () => clearInterval(t) }, [running])
 
   const runNow = async () => {
     setMsg('')
-    try { await api('/agent/run-now', { method: 'POST' }); setMsg('Test run started. It stops by itself after 60 minutes.'); load() }
+    try { await api('/agent/run-now', { method: 'POST' }); setMsg('Test run started. The log below updates live; it stops by itself after 60 minutes.'); setOpen(null); setTimeout(load, 1500) }
     catch (e) { setMsg(e.message) }
   }
 
@@ -44,15 +52,20 @@ export default function Overview({ settings: s, go }) {
             <h2 className="font-semibold">Recent runs</h2>
             <button className="btn-ghost !py-1" onClick={load}>Refresh</button>
           </div>
+          {running && <div className="mt-3 flex items-center gap-2 rounded-lg bg-indigo-50 border border-indigo-200 px-3 py-2 text-sm text-indigo-800">
+            <span className="h-3 w-3 rounded-full bg-indigo-600 animate-pulse" /> Agent is running — this page updates every few seconds.</div>}
+          {offline && <p className="mt-2 text-sm text-amber-700">Can't reach the server right now (it may be restarting). Retrying automatically…</p>}
+          {updated && <p className="text-xs text-slate-400 mt-1">Updated {updated.toLocaleTimeString()}</p>}
           {!runs.length && <p className="text-sm text-slate-500 mt-3">No runs yet.</p>}
           <ul className="divide-y mt-2">
             {runs.map(r => (
               <li key={r.id} className="py-2">
-                <button className="w-full flex justify-between text-sm" onClick={() => setOpen(open === r.id ? null : r.id)}>
+                <button className="w-full flex flex-wrap justify-between gap-x-3 gap-y-1 text-sm text-left" onClick={() => setOpen(open === r.id ? null : r.id)}>
                   <span>{new Date(r.started_at).toLocaleString(undefined, { timeZone: s?.timezone })} · <span className="text-slate-500">{r.trigger}</span></span>
-                  <span className="flex gap-3"><span className="text-emerald-700">{r.applied_count} applied</span>
+                  <span className="flex flex-wrap gap-x-3"><span className="text-emerald-700">{r.applied_count} applied</span>
                     <span className="text-slate-500">{r.tokens_used.toLocaleString()} tokens</span>
-                    <span className={r.status === 'done' ? 'text-slate-700' : r.status === 'running' ? 'text-indigo-600' : 'text-amber-700'}>{r.status}</span></span>
+                    <span className={`font-medium ${r.status === 'done' ? 'text-slate-700' : r.status === 'running' ? 'text-indigo-600' : 'text-amber-700'}`}>{r.status.replace(/_/g, ' ')}</span>
+                    <span className="text-indigo-600">{open === r.id ? '▲ hide log' : '▼ log'}</span></span>
                 </button>
                 {open === r.id && <pre className="mt-2 text-xs bg-slate-900 text-slate-100 rounded-lg p-3 max-h-80 overflow-auto whitespace-pre-wrap">{r.log || '(no log yet)'}</pre>}
               </li>
