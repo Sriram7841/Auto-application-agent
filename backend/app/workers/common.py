@@ -27,7 +27,7 @@ class RunContext:
 async def score_job(ctx: RunContext, title: str, company: str, location: str, description: str) -> dict:
     user = (f"CANDIDATE PROFILE:\n{ctx.profile_json}\n\nTARGET ROLES: {', '.join(ctx.roles)}\n"
             f"PREFERRED LOCATIONS: {', '.join(ctx.locations)}\n\nJOB TITLE: {title}\nCOMPANY: {company}\n"
-            f"LOCATION: {location}\n\nJOB DESCRIPTION:\n{description[:7000]}")
+            f"LOCATION: {location}\n\nJOB DESCRIPTION:\n{description[:5000]}")
     d = await ctx.llm.complete_json(MATCH_SYSTEM, user, max_tokens=400)
     try:
         d["match_score"] = int(float(d.get("match_score", 0)))

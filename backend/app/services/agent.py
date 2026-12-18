@@ -19,7 +19,7 @@ from ..workers import linkedin_worker, naukri_worker
 from ..workers.base import CheckpointError, LazyPage, launch_args, new_context
 from ..workers.common import RunContext
 from .llm_engine import MERGE_SYSTEM, PROFILE_SYSTEM, BudgetExceeded
-from .llm_pool import LLMPool, build_pool
+from .llm_pool import AllKeysExhausted, LLMPool, build_pool
 
 log = logging.getLogger("autoapply")
 RUNNING: set[int] = set()
@@ -253,6 +253,10 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
                 raise ValueError("No settings saved")
             llm = await make_llm(db, cfg, logline)
             profile_json = cfg.candidate_profile
+            try:  # compact JSON = fewer tokens per request (matters on free tiers)
+                profile_json = json.dumps(json.loads(profile_json), ensure_ascii=False, separators=(",", ":"))
+            except ValueError:
+                pass
             if not profile_json:
                 raise ValueError("No candidate profile yet - run 'Sync profile' first")
             if cfg.resume_bytes:
@@ -312,6 +316,10 @@ async def run_for_user(user_id: int, deadline: datetime, trigger: str = "schedul
                     logline(f"STOPPED {plat}: {e}")
                     await _set_session(user_id, plat, "expired")
                     status = "needs_attention"
+                except AllKeysExhausted as e:
+                    logline(f"STOPPED: {e} Remaining jobs will be checked on the next run.")
+                    status = "ai_unavailable"
+                    break
                 finally:
                     applied += rc.applied
                     await pages.close()

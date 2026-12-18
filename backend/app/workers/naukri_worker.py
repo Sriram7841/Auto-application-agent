@@ -5,7 +5,9 @@ import re
 from playwright.async_api import Page
 
 from ..services.llm_engine import BudgetExceeded
+from ..services.llm_pool import AllKeysExhausted
 from .base import CheckpointError, answer_fields, pace, past
+from .ai_navigator import apply_with_ai
 from .common import RunContext, score_job
 
 
@@ -105,14 +107,9 @@ async def _apply(page: Page, ctx: RunContext, title: str) -> tuple[str, str]:
     btn = page.locator('#apply-button, button:has-text("Apply")').first
     if not await btn.count():
         return "skipped", "No Apply button"
-    if not ctx.auto_submit:
-        return "matched", "Dry run: would apply"
-    await btn.click(timeout=10000)
-    await page.wait_for_timeout(4000)
-    _check_wall(page)
-    if await page.locator('text=/successfully applied|Applied to/i').count():
-        return "applied", "Applied on Naukri"
-    return await _chatbot(page, ctx, title)
+    # AI-guided: reads the page and decides what to click/fill (handles the recruiter questionnaire too)
+    return await apply_with_ai(page, ctx.llm, ctx.profile_json, ctx.extra_facts, title, ctx.resume_path,
+                               ctx.auto_submit, ctx.log, deadline_check=lambda: past(ctx.deadline))
 
 
 async def run(pages, ctx: RunContext):

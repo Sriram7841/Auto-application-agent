@@ -1,8 +1,10 @@
 """Failover across a user's keys. Every request goes to the highest-priority healthy key; if it fails for
 quota, rate limit, billing, auth, model or server reasons, the same request is retried on the next key,
 so a task never fails just because one provider ran out."""
+import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -16,30 +18,56 @@ from .llm_engine import BudgetExceeded, LLMEngine, LLMError, extract_json
 log = logging.getLogger("autoapply.pool")
 
 
+BILLING_PHRASES = ("insufficient_quota", "credit balance", "no credits", "credit_balance", "payment required",
+                   "billing_hard_limit", "exceeded your current quota", "add credits", "purchase credits")
+
+
+class AllKeysExhausted(LLMError):
+    pass
+
+
+def retry_after(e: Exception) -> float | None:
+    """Seconds the provider asked us to wait (e.g. Groq 'Please try again in 8.25s')."""
+    raw = getattr(e, "raw", "") or str(e)
+    m = re.search(r"try again in\s*(?:(\d+)m)?\s*([\d.]+)\s*s", raw, re.I) or re.search(r'retry[_ -]?after["\s:=]*([\d.]+)', raw, re.I)
+    if not m:
+        return None
+    if m.lastindex == 2:
+        return (float(m.group(1) or 0) * 60) + float(m.group(2))
+    return float(m.group(1))
+
+
 def classify(e: Exception) -> tuple[str, timedelta | None]:
     """Returns (kind, cooldown). cooldown None = disable until the user re-tests the key."""
     if isinstance(e, httpx.TimeoutException):
-        return "timeout", timedelta(minutes=5)
+        return "timeout", timedelta(minutes=3)
     if isinstance(e, httpx.TransportError):
         return "network", timedelta(minutes=1)
     if not isinstance(e, LLMError):
         return "unknown", timedelta(minutes=2)
     st, low = e.status, (e.raw or str(e)).lower()
-    if st in (401, 403) or "api key not valid" in low or "invalid api key" in low:
+    if st in (401, 403) or "api key not valid" in low or "invalid api key" in low or "invalid x-api-key" in low:
         return "auth", None
-    if st == 402 or "billing" in low or "insufficient" in low or "credit" in low:
+    if st == 402 or any(p in low for p in BILLING_PHRASES):
         return "billing", timedelta(hours=6)
-    if st == 429 or "quota" in low or "rate limit" in low or "resource_exhausted" in low:
-        daily = any(w in low for w in ("per day", "perday", "daily", "requests per day", "tokens per day", "rpd", "tpd"))
+    if st == 429 or "rate limit" in low or "resource_exhausted" in low or "quota" in low:
+        daily = any(w in low for w in ("per day", "perday", "requests per day", "tokens per day", "(rpd)", "(tpd)", "daily"))
         return ("quota_daily", timedelta(hours=6)) if daily else ("rate_limit", timedelta(minutes=2))
     if st == 404 or "model_not_found" in low or "does not exist" in low:
         return "model", None
-    if st >= 500:
+    if st >= 500 or "overloaded" in low or "high demand" in low:
         return "server", timedelta(minutes=2)
     return "bad_request", timedelta(0)  # skip for this call only
 
 
-KEY_WIDE = {"auth", "billing", "network"}  # these affect every model on the key
+KEY_WIDE = {"auth", "billing", "network"}
+WHY = {"auth": "key rejected", "billing": "no credits/billing on this account", "network": "network problem",
+       "rate_limit": "rate limit", "quota_daily": "daily quota used up", "server": "provider overloaded",
+       "timeout": "no reply in time", "model": "model not available"}
+
+
+def _why(kind: str) -> str:
+    return WHY.get(kind, kind)  # these affect every model on the key
 
 
 @dataclass
@@ -65,6 +93,7 @@ class LLMPool:
         self.log_fn = log_fn or (lambda m: None)
         self.dead: set = set()       # (key_id, model) slots out for this run
         self.dead_keys: set[int] = set()
+        self.transient_dead: set = set()
         self.active: _Slot | None = None
 
     @property
@@ -80,38 +109,66 @@ class LLMPool:
         return (self.active or self.slots[0]).engine.model
 
     async def complete(self, system: str, user: str, want_json: bool = True, max_tokens: int = 2048,
-                       skip: set[int] | None = None) -> str:
+                       skip: set | None = None) -> str:
+        for round_ in range(2):
+            try:
+                return await self._complete_once(system, user, want_json, max_tokens, skip)
+            except AllKeysExhausted as e:
+                # every key failed only for temporary reasons (rate limit / overload): wait once, then retry all
+                if round_ == 0 and getattr(e, "transient", False):
+                    self.log_fn("AI: all keys busy or rate-limited - waiting 45 s and retrying")
+                    self.dead -= self.transient_dead
+                    self.transient_dead.clear()
+                    await asyncio.sleep(45)
+                    continue
+                raise
+
+    async def _complete_once(self, system, user, want_json, max_tokens, skip) -> str:
         if self.budget_remaining is not None and self.tokens_used >= self.budget_remaining:
             raise BudgetExceeded("Daily token budget reached")
-        errors = []
+        errors, transient_only = [], True
         for slot in self.slots:
             if slot.key_id in self.dead_keys or slot.sid in self.dead or (skip and slot.sid in skip):
                 continue
-            before = slot.engine.tokens_used
-            try:
-                out = await slot.engine.complete(system, user, want_json, max_tokens)
-                slot.used += slot.engine.tokens_used - before
-                if self.active is not slot:
-                    if self.active is not None:
-                        self.log_fn(f"AI: switched to '{slot.label}' · {slot.engine.model}")
-                    self.active = slot
-                return out
-            except BudgetExceeded:
-                raise
-            except Exception as e:  # noqa: BLE001 - every failure moves on to the next key
-                slot.used += slot.engine.tokens_used - before
-                kind, cool = classify(e)
-                errors.append(f"{slot.label}/{slot.engine.model}: {str(e)[:120]}")
-                if kind == "bad_request":
-                    continue
-                if kind in KEY_WIDE:
-                    self.dead_keys.add(slot.key_id)
-                    self.log_fn(f"AI key '{slot.label}' unavailable ({kind}); trying the next key")
-                else:
-                    self.dead.add(slot.sid)
-                    self.log_fn(f"AI model {slot.engine.model} on '{slot.label}' unavailable ({kind}); trying the next model")
-                await _mark(slot.key_id, slot.engine.model, kind, str(e), cool)
-        raise LLMError("All your AI keys failed for this request. " + " | ".join(errors[-4:]))
+            for attempt in range(3):
+                before = slot.engine.tokens_used
+                try:
+                    out = await slot.engine.complete(system, user, want_json, max_tokens)
+                    slot.used += slot.engine.tokens_used - before
+                    if self.active is not slot:
+                        if self.active is not None:
+                            self.log_fn(f"AI: now using '{slot.label}' · {slot.engine.model}")
+                        self.active = slot
+                    return out
+                except BudgetExceeded:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    slot.used += slot.engine.tokens_used - before
+                    kind, cool = classify(e)
+                    wait = retry_after(e)
+                    # short waits: retry the same model instead of giving it up
+                    if attempt < 2 and ((kind == "rate_limit" and (wait or 0) <= 30) or kind == "server"):
+                        await asyncio.sleep(min(max(wait or 0, 3 if kind == "server" else 5) + 0.5, 31))
+                        continue
+                    errors.append(f"{slot.label}/{slot.engine.model}: {str(e)[:120]}")
+                    if kind == "bad_request":
+                        self.log_fn(f"AI: {slot.engine.model} rejected the request ({str(e)[:100]}); trying the next model")
+                        break
+                    if kind not in ("rate_limit", "server", "timeout", "network"):
+                        transient_only = False
+                    if kind in KEY_WIDE:
+                        self.dead_keys.add(slot.key_id)
+                        self.log_fn(f"AI key '{slot.label}' unavailable ({_why(kind)}); trying the next key")
+                    else:
+                        self.dead.add(slot.sid)
+                        if kind in ("rate_limit", "server", "timeout"):
+                            self.transient_dead.add(slot.sid)
+                        self.log_fn(f"AI model {slot.engine.model} on '{slot.label}' unavailable ({_why(kind)}); trying the next model")
+                    await _mark(slot.key_id, slot.engine.model, kind, str(e), cool)
+                    break
+        err = AllKeysExhausted("All your AI keys/models are unavailable right now. " + " | ".join(errors[-4:]))
+        err.transient = transient_only and bool(errors)
+        raise err
 
     async def complete_json(self, system: str, user: str, max_tokens: int = 2048) -> dict:
         tried: set[int] = set()
@@ -219,6 +276,14 @@ async def build_pool(db, user_id: int, budget_remaining: int | None, log_fn=None
             continue
         base = k.base_url if (k.provider_choice == "custom" or k.provider == "custom") else ""
         label = k.label or f"{k.provider} key"
+        if not k.models_json and not k.model:  # older key: discover all its models once
+            try:
+                from .llm_engine import resolve_key
+                r = await resolve_key(key, k.provider or "", "", base)
+                k.models_json, k.resolved_model = json.dumps(r.get("models") or [r["model"]]), k.resolved_model or r["model"]
+                await db.commit()
+            except Exception:
+                pass
         key_resting = bool(k.cooldown_until and _aware(k.cooldown_until) > now)
         cds = _load(k.model_cooldowns_json)
         for m in _models_of(k):

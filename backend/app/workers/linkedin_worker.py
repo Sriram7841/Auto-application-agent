@@ -11,7 +11,9 @@ from urllib.parse import quote_plus
 from playwright.async_api import Page
 
 from ..services.llm_engine import BudgetExceeded
+from ..services.llm_pool import AllKeysExhausted
 from .base import CheckpointError, answer_fields, extract_fields, fill_fields, pace, past
+from .ai_navigator import apply_with_ai
 from .common import RunContext, score_job
 
 DIALOG = 'div[role="dialog"]'
@@ -289,7 +291,8 @@ async def run(pages, ctx: RunContext):
                     await page.wait_for_timeout(2500)
                     _check_wall(page)
                     title = title or await _text(page, ["h1"])
-                    desc = await _text(page, ["#job-details", ".jobs-description__content"]) or (await page.inner_text("main"))[:7000]
+                    desc = await _text(page, ["#job-details", ".jobs-description__content"]) or \
+                        (await page.locator("body").inner_text(timeout=10000))[:6000]
                 m = await score_job(ctx, title, company, d.get("location") or j.get("location", ""), desc)
                 score, why = m["match_score"], m.get("reasoning", "")
                 if score < ctx.min_score or not m.get("should_apply", True):
@@ -297,19 +300,21 @@ async def run(pages, ctx: RunContext):
                     ctx.log(f"LinkedIn: skip ({score}) {title} @ {company}")
                     await asyncio.sleep(random.uniform(1, 3))
                     continue
-                ctx.log(f"LinkedIn: match ({score}) {title} @ {company} - applying")
+                ctx.log(f"LinkedIn: match ({score}) {title} @ {company} - applying (AI-guided)")
                 page = await pages.get()
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                await page.wait_for_timeout(3000)
+                await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                await page.wait_for_timeout(5000)  # LinkedIn is slow to render on small servers
                 _check_wall(page)
-                status, detail = await _easy_apply(page, ctx, title)
+                status, detail = await apply_with_ai(
+                    page, ctx.llm, ctx.profile_json, ctx.extra_facts, f"{title} at {company}", ctx.resume_path,
+                    ctx.auto_submit, ctx.log, deadline_check=lambda: past(ctx.deadline))
                 await ctx.record("linkedin", jid, title, company, url, score, why, status, detail)
                 if status == "applied":
                     ctx.applied += 1
                 ctx.log(f"LinkedIn: {status} - {title} @ {company} ({score}) {detail}")
                 await pages.close()  # free the browser's memory between applications
                 await pace()
-            except (CheckpointError, BudgetExceeded):
+            except (CheckpointError, BudgetExceeded, AllKeysExhausted):
                 raise
             except Exception as e:  # keep going on per-job errors
                 await ctx.record("linkedin", jid, title, company, url, score, why, "failed", str(e)[:300])
