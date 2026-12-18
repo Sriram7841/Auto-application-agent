@@ -18,8 +18,10 @@ from .llm_engine import BudgetExceeded, LLMEngine, LLMError, extract_json
 log = logging.getLogger("autoapply.pool")
 
 
+# Only real "no money on the account" signals. (Google's free-tier 429 says "exceeded your current quota ...
+# billing details" - that is a per-model rate/day limit, not a billing problem.)
 BILLING_PHRASES = ("insufficient_quota", "credit balance", "no credits", "credit_balance", "payment required",
-                   "billing_hard_limit", "exceeded your current quota", "add credits", "purchase credits")
+                   "billing_hard_limit", "add credits", "purchase credits")
 
 
 class AllKeysExhausted(LLMError):
@@ -29,7 +31,8 @@ class AllKeysExhausted(LLMError):
 def retry_after(e: Exception) -> float | None:
     """Seconds the provider asked us to wait (e.g. Groq 'Please try again in 8.25s')."""
     raw = getattr(e, "raw", "") or str(e)
-    m = re.search(r"try again in\s*(?:(\d+)m)?\s*([\d.]+)\s*s", raw, re.I) or re.search(r'retry[_ -]?after["\s:=]*([\d.]+)', raw, re.I)
+    m = (re.search(r"try again in\s*(?:(\d+)m)?\s*([\d.]+)\s*s", raw, re.I)
+         or re.search(r'retry[_ -]?(?:after|delay)["\s:=]*"?([\d.]+)', raw, re.I))
     if not m:
         return None
     if m.lastindex == 2:
@@ -52,8 +55,10 @@ def classify(e: Exception) -> tuple[str, timedelta | None]:
         return "billing", timedelta(hours=6)
     if st == 429 or "rate limit" in low or "resource_exhausted" in low or "quota" in low:
         daily = any(w in low for w in ("per day", "perday", "requests per day", "tokens per day", "(rpd)", "(tpd)", "daily"))
+        if not daily and (retry_after(e) or 0) > 120:
+            daily = True
         return ("quota_daily", timedelta(hours=6)) if daily else ("rate_limit", timedelta(minutes=2))
-    if st == 404 or "model_not_found" in low or "does not exist" in low:
+    if st == 404 or "model_not_found" in low or "does not exist" in low or "no longer available" in low:
         return "model", None
     if st >= 500 or "overloaded" in low or "high demand" in low:
         return "server", timedelta(minutes=2)
@@ -244,7 +249,10 @@ def _models_of(k: LLMKey) -> list[str]:
         models = json.loads(k.models_json) if k.models_json else []
     except ValueError:
         pass
-    primary = k.model or k.resolved_model
+    from .llm_engine import rank_models
+    if models and k.provider:
+        models = rank_models(k.provider, models) or models  # always use the current best-first order
+    primary = k.model or (models[0] if models else k.resolved_model)
     if primary:
         models = [primary] + [m for m in models if m != primary]
     if k.model:  # a user-pinned model means: only that model on this key

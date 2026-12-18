@@ -19,7 +19,7 @@ log = logging.getLogger("autoapply.llm")
 
 PROVIDERS = {
     "gemini": {"label": "Google AI Studio (Gemini)", "base": "https://generativelanguage.googleapis.com/v1beta",
-               "prefer": ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"], "fallback": "gemini-2.5-flash"},
+               "prefer": [], "fallback": "gemini-flash-lite-latest"},
     "anthropic": {"label": "Anthropic Claude", "base": "https://api.anthropic.com/v1",
                   "prefer": ["haiku", "sonnet"], "fallback": "claude-sonnet-4-5"},
     "openai": {"label": "OpenAI", "base": "https://api.openai.com/v1",
@@ -150,13 +150,12 @@ def pick_model(provider: str, models: list[str]) -> str:
     meta = PROVIDERS[provider]
     chat = [m for m in models if not NON_CHAT.search(m)]
     if provider == "gemini":
-        for pref in meta["prefer"]:  # known fast, stable models first
-            if pref in chat:
-                return pref
-        flash = [m for m in chat if "flash" in m and "lite" not in m and "exp" not in m]
-        stable = [m for m in flash if "preview" not in m] or flash
-        if stable:
-            return sorted(stable, key=_version_key, reverse=True)[0]
+        # newest stable Flash-Lite first: fastest, least overloaded and the most generous free-tier limits
+        for pool in ([m for m in chat if "flash-lite" in m], [m for m in chat if "flash" in m and "lite" not in m]):
+            pool = [m for m in pool if not re.search(r"exp|preview|omni|thinking|live|robotics", m)] or \
+                   [m for m in pool if not re.search(r"omni|live|robotics", m)]
+            if pool:
+                return sorted(pool, key=_version_key, reverse=True)[0]
     for pref in meta["prefer"]:
         exact = [m for m in chat if m == pref]
         if exact:
@@ -180,7 +179,9 @@ def rank_models(provider: str, models: list[str], limit: int = 8) -> list[str]:
         low = m.lower()
         tier = 0
         if provider == "gemini":
-            tier = 0 if ("flash" in low and "lite" not in low) else 1 if "pro" in low else 2 if "lite" in low else 3
+            tier = 0 if "flash-lite" in low else 1 if "flash" in low else 2 if "pro" in low else 3
+            if re.search(r"omni|live|robotics", low):
+                tier = 4
         elif provider == "anthropic":
             tier = 0 if "haiku" in low else 1 if "sonnet" in low else 2
         elif provider == "openai":
@@ -239,7 +240,7 @@ async def resolve_key(api_key: str, provider: str = "", model: str = "", base_ur
 
 class LLMEngine:
     def __init__(self, api_key: str, provider: str = "", model: str = "", base_url: str = "",
-                 budget_remaining: int | None = None, timeout: float = 60):
+                 budget_remaining: int | None = None, timeout: float = 45):
         self.timeout = timeout
         self.api_key = api_key.strip()
         self.provider = provider if provider in PROVIDERS else detect_provider(api_key, base_url)
@@ -281,8 +282,10 @@ class LLMEngine:
                 gen = {"temperature": 0.2, "maxOutputTokens": max_tokens}
                 if want_json:
                     gen["responseMimeType"] = "application/json"
-                if "flash" in self.model:
+                if self.model.startswith("gemini-2"):
                     gen["thinkingConfig"] = {"thinkingBudget": 0}  # no hidden "thinking": much faster
+                elif "flash" in self.model or "lite" in self.model:
+                    gen["thinkingConfig"] = {"thinkingLevel": "low"}  # Gemini 3+: keep thinking short
                 body = {"systemInstruction": {"parts": [{"text": system}]},
                         "contents": [{"role": "user", "parts": [{"text": user}]}], "generationConfig": gen}
                 r = await self._post(c, f"{self.base_url}/models/{self.model}:generateContent",

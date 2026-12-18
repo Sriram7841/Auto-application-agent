@@ -131,7 +131,10 @@ async def _act(page: Page, a: dict, snap: dict, resume_path: str | None) -> str:
             await loc.scroll_into_view_if_needed(timeout=4000)
         except Exception:
             pass
-        await loc.click(timeout=8000)
+        try:
+            await loc.click(timeout=8000)
+        except Exception:  # covered by an overlay or still animating: trigger it directly
+            await loc.evaluate("e => e.click()")
         return f"clicked '{el.get('text') or el.get('label')}'"
     if do == "fill":
         val = str(a.get("value", ""))
