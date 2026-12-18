@@ -100,6 +100,7 @@ class LLMPool:
         self.dead_keys: set[int] = set()
         self.transient_dead: set = set()
         self.active: _Slot | None = None
+        self.active_try: _Slot | None = None
 
     @property
     def tokens_used(self) -> int:
@@ -115,12 +116,41 @@ class LLMPool:
 
     async def complete(self, system: str, user: str, want_json: bool = True, max_tokens: int = 2048,
                        skip: set | None = None) -> str:
+        return await self._run(lambda e: e.complete(system, user, want_json, max_tokens), skip)
+
+    async def chat(self, messages: list[dict], prefer: str = "", only: bool = False, wait_on_busy: bool = True,
+                   **kw) -> tuple[dict, "_Slot"]:
+        """Gateway entry: multi-turn chat with failover. `prefer` = a model id (or provider/model) to try first;
+        `only` = don't fall back to other models. Returns (result, slot used)."""
+        holder = {}
+
+        async def call(e):
+            r = await e.chat(messages, **kw)
+            holder["slot"] = self.active_try
+            return r
+
+        order = self.slots
+        if prefer:
+            p = prefer.lower()
+            match = lambda sl: p in (sl.engine.model.lower(), f"{sl.engine.provider}/{sl.engine.model}".lower())
+            order = [sl for sl in self.slots if match(sl)] + ([] if only else [sl for sl in self.slots if not match(sl)])
+            if not order:
+                raise AllKeysExhausted(f"Model '{prefer}' isn't available right now: it's not on any of your keys, or it is "
+                                       "resting after hitting its limit. Use model 'omni-auto' or allow fallback.", 429)
+        saved, self.slots = self.slots, order
+        try:
+            r = await self._run(call, None, wait_on_busy)
+        finally:
+            self.slots = saved
+        return r, holder.get("slot") or self.active
+
+    async def _run(self, fn, skip, wait_on_busy: bool = True):
         for round_ in range(2):
             try:
-                return await self._complete_once(system, user, want_json, max_tokens, skip)
+                return await self._complete_once(fn, skip)
             except AllKeysExhausted as e:
                 # every key failed only for temporary reasons (rate limit / overload): wait once, then retry all
-                if round_ == 0 and getattr(e, "transient", False):
+                if round_ == 0 and wait_on_busy and getattr(e, "transient", False):
                     self.log_fn("AI: all keys busy or rate-limited - waiting 45 s and retrying")
                     self.dead -= self.transient_dead
                     self.transient_dead.clear()
@@ -128,7 +158,7 @@ class LLMPool:
                     continue
                 raise
 
-    async def _complete_once(self, system, user, want_json, max_tokens, skip) -> str:
+    async def _complete_once(self, fn, skip):
         if self.budget_remaining is not None and self.tokens_used >= self.budget_remaining:
             raise BudgetExceeded("Daily token budget reached")
         errors, transient_only = [], True
@@ -138,7 +168,8 @@ class LLMPool:
             for attempt in range(3):
                 before = slot.engine.tokens_used
                 try:
-                    out = await slot.engine.complete(system, user, want_json, max_tokens)
+                    self.active_try = slot
+                    out = await fn(slot.engine)
                     slot.used += slot.engine.tokens_used - before
                     if self.active is not slot:
                         if self.active is not None:

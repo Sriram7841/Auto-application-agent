@@ -6,12 +6,14 @@ import Overview from './pages/Overview.jsx'
 import SettingsPage from './pages/Settings.jsx'
 import Connections from './pages/Connections.jsx'
 import Applications from './pages/Applications.jsx'
+import Omni from './pages/Omni.jsx'
 
 const TABS = [
   ['overview', 'Dashboard'],
   ['settings', 'AI & Preferences'],
   ['connections', 'Profile & Sessions'],
   ['applications', 'Applications'],
+  ['omni', 'Omni API'],
 ]
 
 export default function App() {
@@ -62,6 +64,7 @@ export default function App() {
         {tab === 'settings' && <SettingsPage settings={settings} onSaved={setSettings} />}
         {tab === 'connections' && <Connections settings={settings} reload={loadSettings} />}
         {tab === 'applications' && <Applications />}
+        {tab === 'omni' && <Omni settings={settings} go={setTab} />}
       </main>
     </div>
   )

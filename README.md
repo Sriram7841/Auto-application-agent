@@ -13,6 +13,23 @@ An open-source AI agent that applies to jobs for you on **LinkedIn (Easy Apply)*
 - **Truthful answers only**: the agent never invents experience, salary or legal status. If it can't answer a question truthfully, the job is marked *Needs attention* and isn't submitted.
 - **Safety rails**: a hard kill-switch when each user's window ends, a daily token budget, per-platform daily caps, a dry-run mode and human-paced delays of 8–22 s. On a login wall or security checkpoint the agent **stops** and asks the user for fresh cookies. It does not try to bypass these.
 
+## Omni API (one key for all your AI keys)
+The app also works as an **LLM gateway**. Add AI keys (Gemini, OpenAI, Claude, Grok, Groq, OpenRouter, GitHub Models and others), then create an **Omni key** (`omni-sk-…`) on the *Omni API* tab. You can use it with any OpenAI-compatible client:
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="https://autoapply-agent.onrender.com/v1", api_key="omni-sk-...")
+r = client.chat.completions.create(model="omni-auto", messages=[{"role": "user", "content": "Hello"}])
+print(r.choices[0].message.content, r.model)   # r.model shows which provider/model answered
+```
+
+- `GET /v1/models` lists `omni-auto` plus every model on your keys, named `provider/model`.
+- `POST /v1/chat/completions` supports multi-turn messages, `temperature`, `max_tokens`, `stop`, JSON mode and streaming.
+- With `omni-auto`, the gateway tries the best available model first. If a model runs out of quota, is rate-limited or fails, the next model or key answers.
+- A named model is tried first, then the gateway falls back to others. Send `X-Omni-Fallback: false` to stop it falling back.
+- Each Omni key has an optional daily request limit, a 60 requests/minute guard, and a usage dashboard. Keys are stored hashed, and the full key is shown only once.
+- Tool/function calling isn't supported yet.
+
 ## Architecture
 
 ```

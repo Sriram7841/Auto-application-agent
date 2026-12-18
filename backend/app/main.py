@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import get_settings
 from .db import init_db
 from .routers.api import router
+from .routers.gateway import manage as omni_manage, v1 as omni_v1
 from .services.agent import mark_interrupted_runs, scheduler_tick, weekly_profile_sync
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -57,6 +58,8 @@ origins = [o.strip() for o in s.frontend_origins.split(",") if o.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins or ["*"], allow_credentials=False,
                    allow_methods=["*"], allow_headers=["*"])
 app.include_router(router)
+app.include_router(omni_manage)
+app.include_router(omni_v1)
 
 # Serve the built React app from the same service (single-URL deployment)
 dist = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", s.frontend_dist))

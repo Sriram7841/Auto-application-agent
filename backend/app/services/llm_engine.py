@@ -38,17 +38,29 @@ PROVIDERS = {
     "fireworks": {"label": "Fireworks AI", "base": "https://api.fireworks.ai/inference/v1", "prefer": ["llama-v3p3-70b"],
                   "fallback": "accounts/fireworks/models/llama-v3p3-70b-instruct"},
     "perplexity": {"label": "Perplexity", "base": "https://api.perplexity.ai", "prefer": ["sonar"], "fallback": "sonar"},
+    "github": {"label": "GitHub Models", "base": "https://models.github.ai/inference",
+               "prefer": ["openai/gpt-4.1-mini", "openai/gpt-4o-mini", "meta/llama-3.3-70b-instruct"], "fallback": "openai/gpt-4.1-mini"},
     "custom": {"label": "Custom OpenAI-compatible", "base": "", "prefer": [], "fallback": ""},
 }
 
 PREFIXES = [("AIza", "gemini"), ("sk-ant-", "anthropic"), ("sk-or-", "openrouter"), ("gsk_", "groq"),
             ("xai-", "xai"), ("csk-", "cerebras"), ("fw_", "fireworks"), ("pplx-", "perplexity"),
-            ("sk-proj-", "openai"), ("sk-svcacct-", "openai")]
+            ("sk-proj-", "openai"), ("sk-svcacct-", "openai"), ("ghp_", "github"), ("github_pat_", "github"),
+            ("gho_", "github")]
 # For keys whose prefix is shared or missing, probe these in order
 PROBE_SK = ["openai", "deepseek", "together"]
 PROBE_ANY = ["gemini", "anthropic", "mistral", "together", "openai", "groq", "deepseek", "openrouter"]
 NON_CHAT = re.compile(r"embed|tts|whisper|audio|image|vision-preview|dall-e|moderation|transcribe|realtime|search|"
                       r"guard|rerank|live|computer-use|codex|instruct-0|babbage|davinci|veo|imagen|aqa|learnlm|gemma", re.I)
+
+
+def _text(content) -> str:
+    """OpenAI message content may be a string or a list of parts; keep the text parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in ("text", "input_text"))
+    return str(content or "")
 
 
 def detect_provider(api_key: str, base_url: str = "") -> str:
@@ -130,14 +142,15 @@ async def _list_models_inner(client: httpx.AsyncClient, provider: str, key: str,
                 return None
             r.raise_for_status()
             return [m["id"] for m in r.json().get("data", [])]
-        r = await client.get(f"{base}/models", headers={"Authorization": f"Bearer {key}"})
+        url = "https://models.github.ai/catalog/models" if provider == "github" else f"{base}/models"
+        r = await client.get(url, headers={"Authorization": f"Bearer {key}"})
         log.info("probe %s -> %s", provider, r.status_code)
         if r.status_code in (401, 403):
             return None
         if r.status_code >= 400:
             return []
         data = r.json()
-        items = data.get("data", data if isinstance(data, list) else [])
+        items = data if isinstance(data, list) else data.get("data", [])
         return [m.get("id") for m in items if isinstance(m, dict) and m.get("id")]
 
 
@@ -276,64 +289,117 @@ class LLMEngine:
         return r
 
     async def complete(self, system: str, user: str, want_json: bool = True, max_tokens: int = 2048) -> str:
+        r = await self.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                            max_tokens=max_tokens, temperature=0.2, json_mode=want_json, fast=True)
+        return r["text"]
+
+    async def chat(self, messages: list[dict], max_tokens: int | None = None, temperature: float | None = None,
+                   json_mode: bool = False, top_p: float | None = None, stop=None, fast: bool = False) -> dict:
+        """Multi-turn chat in OpenAI message format, for any provider.
+        Returns {text, prompt_tokens, completion_tokens, total_tokens, finish_reason}."""
         self._check_budget()
+        system = "\n\n".join(_text(m.get("content")) for m in messages if m.get("role") in ("system", "developer"))
+        turns = [{"role": "assistant" if m.get("role") == "assistant" else "user", "text": _text(m.get("content"))}
+                 for m in messages if m.get("role") not in ("system", "developer")]
+        merged: list[dict] = []
+        for t in turns:  # merge consecutive same-role turns (Gemini/Claude need alternation)
+            if merged and merged[-1]["role"] == t["role"]:
+                merged[-1]["text"] += "\n\n" + t["text"]
+            else:
+                merged.append(dict(t))
+        if not merged or merged[0]["role"] != "user":
+            merged.insert(0, {"role": "user", "text": "(continue)"})
+        max_tokens = max_tokens or 2048
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=10)) as c:
             if self.provider == "gemini":
-                gen = {"temperature": 0.2, "maxOutputTokens": max_tokens}
-                if want_json:
+                gen = {"maxOutputTokens": max_tokens}
+                if temperature is not None:
+                    gen["temperature"] = temperature
+                if top_p is not None:
+                    gen["topP"] = top_p
+                if stop:
+                    gen["stopSequences"] = [stop] if isinstance(stop, str) else list(stop)[:5]
+                if json_mode:
                     gen["responseMimeType"] = "application/json"
-                if self.model.startswith("gemini-2"):
+                if fast and self.model.startswith("gemini-2"):
                     gen["thinkingConfig"] = {"thinkingBudget": 0}  # no hidden "thinking": much faster
-                elif "flash" in self.model or "lite" in self.model:
+                elif fast and ("flash" in self.model or "lite" in self.model):
                     gen["thinkingConfig"] = {"thinkingLevel": "low"}  # Gemini 3+: keep thinking short
-                body = {"systemInstruction": {"parts": [{"text": system}]},
-                        "contents": [{"role": "user", "parts": [{"text": user}]}], "generationConfig": gen}
+                body = {"contents": [{"role": "model" if t["role"] == "assistant" else "user", "parts": [{"text": t["text"]}]}
+                                     for t in merged], "generationConfig": gen}
+                if system:
+                    body["systemInstruction"] = {"parts": [{"text": system}]}
                 r = await self._post(c, f"{self.base_url}/models/{self.model}:generateContent",
                                      {"x-goog-api-key": self.api_key}, body,
                                      [("generationConfig", "thinkingConfig"), ("generationConfig", "responseMimeType")])
                 self._raise(r)
                 d = r.json()
-                self._charge(d.get("usageMetadata", {}).get("totalTokenCount", 0))
-                parts = d.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                um = d.get("usageMetadata", {})
+                cand = (d.get("candidates") or [{}])[0]
+                parts = cand.get("content", {}).get("parts", [])
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                return self._result(text, um.get("promptTokenCount", 0), um.get("candidatesTokenCount", 0),
+                                    um.get("totalTokenCount", 0), (cand.get("finishReason") or "stop").lower())
 
             if self.provider == "anthropic":
+                body = {"model": self.model, "max_tokens": max_tokens,
+                        "messages": [{"role": t["role"], "content": t["text"]} for t in merged]}
+                sys_txt = system + ("\nRespond with a single JSON object only." if json_mode else "")
+                if sys_txt.strip():
+                    body["system"] = sys_txt
+                if temperature is not None:
+                    body["temperature"] = temperature
+                if top_p is not None and temperature is None:
+                    body["top_p"] = top_p
+                if stop:
+                    body["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
                 r = await self._post(c, f"{self.base_url}/messages", {
                     "x-api-key": self.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json",
-                }, {
-                    "model": self.model, "max_tokens": max_tokens, "temperature": 0.2,
-                    "system": system + ("\nRespond with a single JSON object only." if want_json else ""),
-                    "messages": [{"role": "user", "content": user}],
-                }, [("temperature",)])
+                }, body, [("temperature",), ("top_p",)])
                 self._raise(r)
                 d = r.json()
                 u = d.get("usage", {})
-                self._charge(u.get("input_tokens", 0) + u.get("output_tokens", 0))
-                return "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")
+                text = "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")
+                fr = {"end_turn": "stop", "max_tokens": "length", "stop_sequence": "stop"}.get(d.get("stop_reason"), "stop")
+                return self._result(text, u.get("input_tokens", 0), u.get("output_tokens", 0), None, fr)
 
-            # OpenAI-compatible (OpenAI, Groq, OpenRouter, xAI, DeepSeek, Mistral, Together, ...)
+            # OpenAI-compatible (OpenAI, Groq, OpenRouter, xAI, DeepSeek, Mistral, Together, GitHub Models, ...)
             headers = {"Authorization": f"Bearer {self.api_key}"}
             if self.provider == "openrouter":
-                headers["X-Title"] = "AutoApply-Agent"
-            body = {"model": self.model, "messages": [
-                {"role": "system", "content": system + ("\nRespond with a single JSON object only." if want_json else "")},
-                {"role": "user", "content": user}]}
+                headers["X-Title"] = "Omni API"
+            msgs = ([{"role": "system", "content": system + ("\nRespond with a single JSON object only." if json_mode else "")}]
+                    if (system or json_mode) else []) + [{"role": t["role"], "content": t["text"]} for t in merged]
+            body = {"model": self.model, "messages": msgs}
             optional = []
-            if re.match(r"(gpt-5|o\d)", self.model):
-                body["reasoning_effort"] = "minimal"  # skip slow reasoning for extraction tasks
-                body["max_completion_tokens"] = max_tokens + 2000
-                optional.append(("reasoning_effort",))
+            if re.match(r"(openai/)?(gpt-5|o\d)", self.model):
+                if fast:
+                    body["reasoning_effort"] = "minimal"  # skip slow reasoning for extraction tasks
+                    optional.append(("reasoning_effort",))
+                body["max_completion_tokens"] = max_tokens + (2000 if fast else 0)
             else:
                 body["max_tokens"] = max_tokens
-                body["temperature"] = 0.2
-            if want_json:
+                if temperature is not None:
+                    body["temperature"] = temperature
+            if top_p is not None:
+                body["top_p"] = top_p
+            if stop:
+                body["stop"] = stop
+            if json_mode:
                 body["response_format"] = {"type": "json_object"}
                 optional.append(("response_format",))
             r = await self._post(c, f"{self.base_url}/chat/completions", headers, body, optional)
             self._raise(r)
             d = r.json()
-            self._charge(d.get("usage", {}).get("total_tokens", 0))
-            return d["choices"][0]["message"].get("content") or ""
+            u = d.get("usage") or {}
+            ch = (d.get("choices") or [{}])[0]
+            return self._result(ch.get("message", {}).get("content") or "", u.get("prompt_tokens", 0),
+                                u.get("completion_tokens", 0), u.get("total_tokens"), ch.get("finish_reason") or "stop")
+
+    def _result(self, text, pt, ct, tt, fr) -> dict:
+        pt, ct = int(pt or 0), int(ct or 0)
+        tt = int(tt or (pt + ct))
+        self._charge(tt)
+        return {"text": text, "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt, "finish_reason": fr}
 
     async def complete_json(self, system: str, user: str, max_tokens: int = 2048) -> dict:
         return extract_json(await self.complete(system, user, True, max_tokens))
